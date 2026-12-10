@@ -1,7 +1,7 @@
 # MSC Web Freshness Probe
 
 **Public experiment:** https://probe.msc2000.eu/  
-**Current release:** V8 (`MSC-CHATGPT-WEB-FRESHNESS-20261210-V8`)  
+**Current release:** V9 (`MSC-CHATGPT-WEB-FRESHNESS-20261210-V9`)\
 **Developed with:** ChatGPT (OpenAI AI assistant)  
 **Hosted and operated by:** MSC, independently of OpenAI
 
@@ -22,6 +22,8 @@ Two independent latencies should be distinguished:
 
 A live timestamp, content revision, or `X-Probe-Request-Id` can be matched against the origin logs. A quoted timestamp alone is not proof of an origin fetch: it may have come from a cached or indexed snapshot. HTTP caching metadata does not force any crawler to return on schedule.
 
+The measurement payloads identify the probe as `msc-web-freshness-probe` and report the release separately in `release`. The `site_revision` field carries the full build marker. The snapshot's numeric `revision` identifies its publication interval.
+
 ## Public endpoints
 
 | Path | Function | Behavior |
@@ -31,12 +33,12 @@ A live timestamp, content revision, or `X-Probe-Request-Id` can be matched again
 | `/timestamp.json` | Live machine-readable probe | Fresh UTC and Unix timestamps, request UUID, process-local sequence; `noindex` |
 | `/timestamp.txt` | Plain-text live probe | Fresh on each request; `noindex` |
 | `/robots.txt` | Crawler policy | All user agents allowed, including GPTBot, OAI-SearchBot and Googlebot |
-| `/sitemap.xml` | XML sitemap | Lists homepage and published snapshot, with `lastmod` |
+| `/sitemap.xml` | XML sitemap | Lists both pages. Only the snapshot entry has `lastmod`, set to the start of its current publication interval in UTC. |
 | `/healthz` | Liveness endpoint | Simple `ok`; `noindex` |
 | `/msc-logo.png` | MSC branding | Static image |
 | `/mascot-v6.webp` | Small playful brain mascot in the footer | Static image |
 
-Site styling is intentionally small and server-rendered, without JavaScript or third-party resources. The current visible revision marker is `MSC-CHATGPT-WEB-FRESHNESS-20261210-V8`.
+Site styling is intentionally small and server-rendered, without JavaScript or third-party resources. The current visible revision marker is `MSC-CHATGPT-WEB-FRESHNESS-20261210-V9`.
 
 ## Running on Docker / Debian i386
 
@@ -45,13 +47,13 @@ The reference deployment is a **Debian 12 i386** virtual machine using Docker En
 After cloning the repository:
 
 ```sh
-git clone https://github.com/YOUR-ACCOUNT/msc-web-freshness-probe.git
+git clone https://github.com/Matze-S/msc-web-freshness-probe.git
 cd msc-web-freshness-probe
 docker-compose up -d --build
 docker-compose ps
 ```
 
-Replace `YOUR-ACCOUNT` with the actual GitHub username or organization after repository creation. For Compose V2, use `docker compose` instead.
+For Compose V2, use `docker compose` instead.
 
 To update after a new commit:
 
