@@ -5,6 +5,7 @@ import html
 import json
 import os
 from pathlib import Path
+import re
 import threading
 import time
 import uuid
@@ -17,8 +18,11 @@ from xml.sax.saxutils import escape as xml_escape
 PORT = int(os.getenv('PORT', '8080'))
 PUBLIC_BASE_URL = os.getenv('PUBLIC_BASE_URL', 'https://probe.msc2000.eu').rstrip('/')
 PUBLISH_INTERVAL_SECONDS = int(os.getenv('PUBLISH_INTERVAL_SECONDS', '3600'))
-PROBE_ID = 'msc-web-freshness-probe-v7'
-SITE_REVISION = 'MSC-CHATGPT-WEB-FRESHNESS-20261210-V8'
+PROBE_ID = 'msc-web-freshness-probe'
+RELEASE_NUMBER = 9
+RELEASE = f'V{RELEASE_NUMBER}'
+SITE_REVISION = f'MSC-CHATGPT-WEB-FRESHNESS-20261210-{RELEASE}'
+ENTITY_TAG = re.compile(r'(?:^|,)[ \t]*(?:W/)?("[\x21\x23-\x7e\x80-\xff]*")[ \t]*(?=,|$)')
 if not (60 <= PUBLISH_INTERVAL_SECONDS <= 86400):
     raise ValueError('PUBLISH_INTERVAL_SECONDS must be between 60 and 86400')
 if not PUBLIC_BASE_URL.startswith('https://'):
@@ -49,6 +53,7 @@ def published_payload(ts):
     boundary = published_at(ts)
     return {
         'probe_id': PROBE_ID,
+        'release': RELEASE,
         'site_revision': SITE_REVISION,
         'published_utc': iso_from_seconds(boundary),
         'published_unix': boundary,
@@ -113,7 +118,7 @@ small,.muted{{opacity:.8}}.tag{{display:inline-block;padding:.2rem .55rem;border
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = 'MSC-Web-Freshness-Probe/7.0'
+    server_version = f'MSC-Web-Freshness-Probe/{RELEASE_NUMBER}.0'
     sys_version = ''
 
     def log_message(self, fmt, *args):
@@ -157,6 +162,7 @@ class Handler(BaseHTTPRequestHandler):
                 seq = sequence
             data = {
                 'probe_id': PROBE_ID,
+                'release': RELEASE,
                 'site_revision': SITE_REVISION,
                 'origin_utc': iso_from_ns(now_ns),
                 'origin_unix_ms': now_ns // 1_000_000,
@@ -193,10 +199,12 @@ class Handler(BaseHTTPRequestHandler):
             etag = etag_for(body)
             cache_control = 'no-cache, must-revalidate'
             # Correct 304 behavior for conditional requests on deterministic snapshots only.
-            inm = self.headers.get('If-None-Match')
+            inm = self.headers.get_all('If-None-Match')
             ims = self.headers.get('If-Modified-Since')
             if inm is not None:
-                if etag in [x.strip() for x in inm.split(',')] or inm.strip() == '*':
+                # If-None-Match uses weak comparison, so compare only the quoted tags.
+                entity_tags = ','.join(inm)
+                if entity_tags.strip() == '*' or etag in ENTITY_TAG.findall(entity_tags):
                     status = 304
             elif ims:
                 try:
@@ -213,6 +221,7 @@ class Handler(BaseHTTPRequestHandler):
                 seq = sequence
             data = {
                 'probe_id': PROBE_ID,
+                'release': RELEASE,
                 'site_revision': SITE_REVISION,
                 'origin_utc': iso_from_ns(now_ns),
                 'origin_unix_ms': now_ns // 1_000_000,

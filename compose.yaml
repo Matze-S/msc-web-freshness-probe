@@ -3,7 +3,7 @@ version: '2.4'
 services:
   web-freshness-probe:
     build: .
-    image: msc-web-freshness-probe:8.0
+    image: msc-web-freshness-probe:9.0
     platform: linux/386
     container_name: msc-web-freshness-probe
     restart: unless-stopped
