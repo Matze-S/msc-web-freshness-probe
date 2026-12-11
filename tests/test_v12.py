@@ -17,7 +17,7 @@ from syslog_output import SyslogOutput
 
 TIMESTAMP = '2026-12-01T16:45:00.123456Z'
 EVENT = '{"event":"test","utc":"2026-12-01T16:45:00.123456Z"}'
-BUILD = 'MSC-CHATGPT-WEB-FRESHNESS-20261211-V12'
+BUILD = server.SITE_REVISION
 
 
 @contextlib.contextmanager
@@ -152,10 +152,10 @@ class SyslogTests(unittest.TestCase):
 
 
 class OriginTests(unittest.TestCase):
-    """Check that V12 preserves the measurements and fixes date-only caching."""
+    """Check the V12 date-only caching fix and measurement behavior."""
 
     def test_snapshot_revalidation_with_previous_release_date(self):
-        """A V11 date yields the V12 body while a matching current ETag yields 304."""
+        """A V11 date yields the current body and a matching ETag yields 304."""
         boundary = server.published_at(1797004800)
         v11_date = formatdate(boundary, usegmt=True)
         with http_origin() as (port, _), patch.object(server.time, 'time_ns', return_value=(boundary + 1) * 10**9):
@@ -190,11 +190,11 @@ class OriginTests(unittest.TestCase):
             results = {path: request(port, path) for path in paths}
             for path, (status, headers, _) in results.items():
                 self.assertEqual(status, 200, path)
-                self.assertEqual(headers['Server'].strip(), 'MSC-Web-Freshness-Probe/12.0')
+                self.assertEqual(headers['Server'].strip(), server.Handler.server_version)
             _, first_headers, first_body = results['/timestamp.json']
             first = json.loads(first_body)
             self.assertEqual(first['site_revision'], BUILD)
-            self.assertEqual(first['release'], 'V12')
+            self.assertEqual(first['release'], server.RELEASE)
             self.assertEqual(first['request_id'], first_headers['X-Probe-Request-Id'])
             clock.return_value += 125_000_000
             _, _, second_body = request(port, '/timestamp.json')

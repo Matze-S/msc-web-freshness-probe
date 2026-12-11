@@ -21,16 +21,19 @@ import uuid
 from datetime import datetime, timezone
 from email.utils import formatdate
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from ipaddress import IPv4Address, IPv6Address
 from urllib.parse import urlsplit
 from xml.sax.saxutils import escape as xml_escape
 
 from syslog_output import SyslogOutput
 
 PORT = int(os.getenv('PORT', '8080'))
-PUBLIC_BASE_URL = os.getenv('PUBLIC_BASE_URL', 'https://probe.msc2000.eu').rstrip('/')
+# A direct connection speaks HTTP. TLS termination upstream is only visible
+# through a forwarded header or an explicit operator setting.
+PUBLIC_DEFAULT_SCHEME = os.getenv('PUBLIC_DEFAULT_SCHEME', 'http').strip().lower()
 PUBLISH_INTERVAL_SECONDS = int(os.getenv('PUBLISH_INTERVAL_SECONDS', '3600'))
 PROBE_ID = 'msc-web-freshness-probe'
-RELEASE_NUMBER = 12
+RELEASE_NUMBER = 13
 RELEASE = f'V{RELEASE_NUMBER}'
 SITE_REVISION = f'MSC-CHATGPT-WEB-FRESHNESS-20261211-{RELEASE}'
 # Capture the quoted opaque tag without its optional weak prefix. A comma may
@@ -39,8 +42,8 @@ ENTITY_TAG = re.compile(r'(?:^|,)[ \t]*(?:W/)?("[\x21\x23-\x7e\x80-\xff]*")[ \t]
 # Reject invalid publication settings before accepting any HTTP requests.
 if not (60 <= PUBLISH_INTERVAL_SECONDS <= 86400):
     raise ValueError('PUBLISH_INTERVAL_SECONDS must be between 60 and 86400')
-if not PUBLIC_BASE_URL.startswith('https://'):
-    raise ValueError('PUBLIC_BASE_URL must use https')
+if PUBLIC_DEFAULT_SCHEME not in ('http', 'https'):
+    raise ValueError('PUBLIC_DEFAULT_SCHEME must be http or https')
 # Read the bundled assets once. Every handler can reuse the immutable bytes
 # without hitting the filesystem, and missing package files fail at startup.
 LOGO_BYTES = Path(__file__).with_name('msc-logo.png').read_bytes()
@@ -51,6 +54,9 @@ sequence = 0
 syslog_output = None
 CONNECTION_ERRORS = (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, TimeoutError)
 HOST_CONTROL_CHARS = re.compile(r'[\x00-\x1f\x7f-\x9f]')
+HOST_AUTHORITY = re.compile(r'([A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(?::([0-9]{1,5}))?')
+DNS_LABEL = re.compile(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?')
+ORIGIN_URL_PATHS = ('/', '/index.html', '/published.html', '/robots.txt', '/sitemap.xml')
 
 
 def iso_from_seconds(sec):
@@ -103,6 +109,87 @@ def log_error(event, error, *, forward=True, **fields):
     log(event=event, utc=iso_from_ns(time.time_ns()), forward=forward,
         error_type=type(error).__name__, errno=getattr(error, 'errno', None),
         message=getattr(error, 'strerror', None) or str(error), **fields)
+
+
+def valid_host(authority):
+    """Validate a DNS or IP authority while preserving the supplied spelling.
+
+    Accept an optional port and require brackets around IPv6. The result will
+    appear in links, so reject URL delimiters, credentials and control
+    characters before rendering. This is a syntax check without DNS lookups.
+    """
+    # A 253-character DNS name can add a root dot, colon and five port digits.
+    match = HOST_AUTHORITY.fullmatch(authority) if len(authority) <= 260 else None
+    if match is None:
+        return False
+    name, port = match.groups()
+    if port is not None and not 1 <= int(port) <= 65535:
+        return False
+    if name.startswith('['):
+        try:
+            IPv6Address(name[1:-1])
+        except ValueError:
+            return False
+        return True
+    # A trailing root dot is valid in a DNS name and remains in the URL.
+    name = name.removesuffix('.')
+    labels = name.split('.')
+    if len(labels) == 4 and all(label.isdigit() for label in labels):
+        try:
+            IPv4Address(name)
+        except ValueError:
+            return False
+        return True
+    return len(name) <= 253 and all(DNS_LABEL.fullmatch(label) for label in labels)
+
+
+def request_origin(headers):
+    """Resolve the origin URL and capture the header decisions for request logs.
+
+    Keep the complete validated authority including any explicit port, since
+    multiple entry points can reach the same process. Use a single recognized
+    X-Forwarded-Proto value when present because a TLS-terminating proxy may
+    speak plain HTTP to this server. Ports alone do not identify that scheme.
+    These client-influenceable headers only control generated URL metadata.
+    """
+    hosts = headers.get_all('Host', ())
+    http_host = HOST_CONTROL_CHARS.sub('\ufffd', hosts[0][:512]) if hosts else None
+    authority = hosts[0].strip(' \t') if len(hosts) == 1 else ''
+    if not hosts:
+        host_status = 'missing'
+    elif len(hosts) > 1:
+        host_status = 'ambiguous'
+    else:
+        host_status = 'valid' if valid_host(authority) else 'invalid'
+
+    forwarded = headers.get_all('X-Forwarded-Proto', ())
+    # Preserve observed values in JSON up to a log size limit. Validate the
+    # original values before any clipping so malformed chains cannot pass.
+    forwarded_proto = ', '.join(value[:512] for value in forwarded)[:512] if forwarded else None
+    scheme = PUBLIC_DEFAULT_SCHEME
+    scheme_source = 'default'
+    if not forwarded:
+        proto_status = 'missing'
+    elif len(forwarded) > 1 or ',' in forwarded[0]:
+        proto_status = 'ambiguous'
+    else:
+        candidate = forwarded[0].strip(' \t').lower()
+        if candidate in ('http', 'https'):
+            scheme = candidate
+            scheme_source = 'x-forwarded-proto'
+            proto_status = 'valid'
+        else:
+            proto_status = 'invalid'
+
+    return {
+        'http_host': http_host,
+        'host_status': host_status,
+        'forwarded_proto': forwarded_proto,
+        'forwarded_proto_status': proto_status,
+        'effective_scheme': scheme,
+        'scheme_source': scheme_source,
+        'effective_base_url': f'{scheme}://{authority}' if host_status == 'valid' else None,
+    }
 
 
 def published_at(ts):
@@ -292,9 +379,15 @@ class Handler(BaseHTTPRequestHandler):
         now_ns = time.time_ns()
         now_sec = now_ns // 1_000_000_000
         # Route by path so query parameters do not change the selected endpoint.
-        path = urlsplit(self.path).path
+        try:
+            path = urlsplit(self.path).path
+        except ValueError:
+            # A malformed absolute target can reach this handler after HTTP parsing.
+            path = None
+        origin = request_origin(self.headers)
+        base_url = origin['effective_base_url']
         # All responses from this handler get a UUID, including HEAD, 304 and
-        # 404. The header and origin log can be joined even after process restart.
+        # controlled errors. The header and origin log can be joined after restart.
         rid = uuid.uuid4().hex
         status = 200
         ctype = 'text/plain; charset=utf-8'
@@ -309,12 +402,13 @@ class Handler(BaseHTTPRequestHandler):
         seq = None
         boundary = published_at(now_sec)
         lastmod_iso = iso_from_seconds(boundary)
-        root_url = PUBLIC_BASE_URL + '/'
-        pub_url = PUBLIC_BASE_URL + '/published.html'
 
-        # Static assets carry no measurement data, so their cache policy can
-        # avoid repeat image transfers without affecting the freshness probe.
-        if path == '/mascot-v6.webp':
+        if path is None or base_url is None:
+            status = 400
+            body = b'invalid request target\n' if path is None else b'missing or invalid Host header\n'
+            noindex = True
+        elif path == '/mascot-v6.webp':
+            # Asset caching avoids repeat image transfers without caching a measurement.
             body = MASCOT_BYTES
             ctype = 'image/webp'
             cache_control = 'public, max-age=86400'
@@ -323,6 +417,7 @@ class Handler(BaseHTTPRequestHandler):
             ctype = 'image/png'
             cache_control = 'public, max-age=86400'
         elif path in ('/', '/index.html'):
+            authority = base_url.partition('://')[2]
             # Protect the increment and capture together. Otherwise two
             # handlers could assign a request the same counter value. This
             # counter does not order response delivery or survive a restart.
@@ -339,7 +434,7 @@ class Handler(BaseHTTPRequestHandler):
                 'request_id': rid,
             }
             body_html = f'''<p><strong>MSC Web Freshness Probe</strong> is a public, independently operated benchmark for search engine discovery, search indexing, and AI-assisted web retrieval. The project is primarily developed with ChatGPT to investigate what ChatGPT can and cannot retrieve from the public web, and how fresh that retrieved information is.</p>
-<p>Unique search terms: <strong>MSC Web Freshness Probe</strong>, <strong>ChatGPT Web Retrieval Freshness Benchmark</strong>, <strong>probe.msc2000.eu</strong>.</p>
+<p>Unique search terms: <strong>MSC Web Freshness Probe</strong>, <strong>ChatGPT Web Retrieval Freshness Benchmark</strong>, <strong>{html.escape(authority)}</strong>.</p>
 <h2>Current origin-generated UTC timestamp</h2>
 <p>The following data is generated anew on each server request, not by JavaScript in the browser.</p>
 <pre id="origin-measurement">{html.escape(json.dumps(data, indent=2, sort_keys=True))}</pre>
@@ -347,10 +442,10 @@ class Handler(BaseHTTPRequestHandler):
 <p><a href="/published.html">Periodically published HTML snapshot</a> (default: every 60 minutes), <a href="/timestamp.json">live JSON timestamp</a>, <a href="/timestamp.txt">live plain-text timestamp</a>, <a href="/sitemap.xml">XML sitemap</a> and <a href="/robots.txt">crawler policy</a>.</p>
 <h2>How to interpret this page</h2>
 <p>An old timestamp seen in a search result may reflect the age of an index or cache. It does not by itself prove a direct request to this server. Each fresh request has its own request ID, which can be compared with the origin logs.</p>
-<p class="muted">The canonical public hostname is probe.msc2000.eu. Research purpose: web retrieval freshness and indexing latency. Static version marker: {SITE_REVISION}.</p>'''
-            body = html_shell('MSC Web Freshness Probe | probe.msc2000.eu',
+<p class="muted">Request host: {html.escape(authority)}. Research purpose: web retrieval freshness and indexing latency. Static version marker: {SITE_REVISION}.</p>'''
+            body = html_shell(f'MSC Web Freshness Probe | {authority}',
                               'MSC Web Freshness Probe, developed with ChatGPT: public benchmark for search indexing, crawler discovery and AI web retrieval latency with verifiable UTC timestamps.',
-                              root_url, body_html)
+                              f'{base_url}/', body_html)
             ctype = 'text/html; charset=utf-8'
             # The live HTML describes this request. Use its time at HTTP-date
             # precision while keeping the precise value in the payload.
@@ -366,7 +461,7 @@ class Handler(BaseHTTPRequestHandler):
 <p><a href="/">Homepage and live origin timestamp</a> · <a href="/timestamp.json">Live JSON measurement</a></p>'''
             body = html_shell('MSC Web Freshness Probe – Published Snapshot',
                               'MSC Web Freshness Probe: periodically updated UTC snapshot for search engine indexing and ChatGPT web retrieval freshness measurements.',
-                              pub_url, body_html)
+                              f'{base_url}/published.html', body_html)
             ctype = 'text/html; charset=utf-8'
             etag = etag_for(body)
             # Caches may store the snapshot, but they must revalidate it
@@ -412,13 +507,13 @@ class Handler(BaseHTTPRequestHandler):
             body = f'''User-agent: *
 Allow: /
 
-Sitemap: {PUBLIC_BASE_URL}/sitemap.xml
+Sitemap: {base_url}/sitemap.xml
 '''.encode('utf-8')
             # All crawlers, including GPTBot, OAI-SearchBot and Googlebot, are allowed.
             cache_control = 'public, max-age=300'
         elif path == '/sitemap.xml':
             ctype = 'application/xml; charset=utf-8'
-            u1, u2 = xml_escape(root_url), xml_escape(pub_url)
+            u1, u2 = xml_escape(f'{base_url}/'), xml_escape(f'{base_url}/published.html')
             body = (f'''<?xml version="1.0" encoding="UTF-8"?>
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
   <url><loc>{u1}</loc></url>
@@ -434,16 +529,14 @@ Sitemap: {PUBLIC_BASE_URL}/sitemap.xml
             body = b'not found\n'
             noindex = True
 
-        # Log the actual Host seen by the origin to distinguish traffic from
-        # aliases or a proxy. Missing Host stays null. Clip the supplied text
-        # and replace controls before logging. Canonical links use configuration.
-        http_host = self.headers.get('Host')
-        if http_host is not None:
-            http_host = HOST_CONTROL_CHARS.sub('\ufffd', http_host[:512])
         try:
             self.send_response(status)
             self.send_header('Content-Type', ctype)
             self.send_header('Cache-Control', cache_control)
+            # The URI already keys caches by authority. The forwarded scheme
+            # can independently change canonical links and must vary as well.
+            if base_url is not None and path in ORIGIN_URL_PATHS:
+                self.send_header('Vary', 'X-Forwarded-Proto')
             # Tell user agents to use the declared media type.
             self.send_header('X-Content-Type-Options', 'nosniff')
             self.send_header('X-Probe-Request-Id', rid)
@@ -466,10 +559,10 @@ Sitemap: {PUBLIC_BASE_URL}/sitemap.xml
             # are recorded as received and do not establish client identity.
             log(event='request', received_utc=iso_from_ns(now_ns), method=self.command,
                 path=path, status=status, request_id=rid, sequence=seq,
-                published_utc=lastmod_iso if path == '/published.html' else None,
-                peer_ip=self.client_address[0], http_host=http_host,
+                published_utc=lastmod_iso if path == '/published.html' and status != 400 else None,
+                peer_ip=self.client_address[0],
                 forwarded_for=self.headers.get('X-Forwarded-For'),
-                user_agent=self.headers.get('User-Agent'))
+                user_agent=self.headers.get('User-Agent'), **origin)
 
 
 def stop_on_sigterm(signum, frame):
@@ -496,8 +589,11 @@ def main():
         log_error('syslog_config_error', error, forward=False)
     try:
         with ProbeServer(('0.0.0.0', PORT), Handler) as server:
+            # Retain the startup log key for consumers. The URL itself is
+            # request-scoped, so only the fallback scheme is known at startup.
             log(event='startup', utc=iso_from_ns(time.time_ns()), port=PORT,
-                public_base_url=PUBLIC_BASE_URL, publish_interval_seconds=PUBLISH_INTERVAL_SECONDS)
+                public_base_url=None, public_default_scheme=PUBLIC_DEFAULT_SCHEME,
+                publish_interval_seconds=PUBLISH_INTERVAL_SECONDS)
             try:
                 server.serve_forever(poll_interval=0.2)
             finally:
