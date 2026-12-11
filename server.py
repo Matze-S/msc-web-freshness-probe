@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""MSC public web freshness probe, standard library only."""
+"""Serve the MSC public web freshness probe over HTTP.
+
+Python's http.server handles requests for live origin timestamps, periodic
+snapshots and the associated pages and assets. Request IDs link live responses
+to structured stdout logs. syslog_output can forward the same events off-host.
+"""
 import hashlib
 import html
 import json
@@ -42,16 +47,24 @@ HOST_CONTROL_CHARS = re.compile(r'[\x00-\x1f\x7f-\x9f]')
 
 
 def iso_from_seconds(sec):
+    """Format epoch seconds as UTC with second precision and a Z suffix."""
     return datetime.fromtimestamp(sec, timezone.utc).isoformat(timespec='seconds').replace('+00:00', 'Z')
 
 
 def iso_from_ns(ns):
+    """Format epoch nanoseconds as UTC with microsecond precision."""
     return datetime.fromtimestamp(ns / 1e9, timezone.utc).isoformat(timespec='microseconds').replace('+00:00', 'Z')
 
 
 def log(*, forward=True, **fields):
+    """Write one JSON event to stdout and optionally queue it for Syslog.
+
+    Events provide an event name and a UTC timestamp in received_utc or utc.
+    Use forward=False for Syslog's own diagnostics to avoid a feedback loop.
+    """
     fields.update(probe_id=PROBE_ID, release=RELEASE, site_revision=SITE_REVISION)
     line = json.dumps(fields, sort_keys=True, separators=(',', ':'))
+    # Keep each JSON line intact when request threads log at the same time.
     with log_lock:
         print(line, flush=True)
     if forward and syslog_output is not None:
@@ -60,16 +73,23 @@ def log(*, forward=True, **fields):
 
 
 def log_error(event, error, *, forward=True, **fields):
+    """Log an exception's type, message and errno when available."""
     log(event=event, utc=iso_from_ns(time.time_ns()), forward=forward,
         error_type=type(error).__name__, errno=getattr(error, 'errno', None),
         message=getattr(error, 'strerror', None) or str(error), **fields)
 
 
 def published_at(ts):
+    """Return the start of the publication interval containing ts, in epoch seconds."""
     return (ts // PUBLISH_INTERVAL_SECONDS) * PUBLISH_INTERVAL_SECONDS
 
 
 def published_payload(ts):
+    """Build snapshot data that stays stable during one interval of a release.
+
+    The numeric revision counts intervals since the Unix epoch. The release
+    and site_revision fields identify the code serving that interval.
+    """
     boundary = published_at(ts)
     return {
         'probe_id': PROBE_ID,
@@ -83,10 +103,12 @@ def published_payload(ts):
 
 
 def etag_for(data):
+    """Return a quoted HTTP entity tag derived from the response bytes."""
     return '"' + hashlib.sha256(data).hexdigest()[:24] + '"'
 
 
 def attribution():
+    """Render the shared project credit and its inline artwork."""
     # Original, generic neural-network symbol: no official OpenAI/ChatGPT branding.
     neural_icon = '''<svg class="brain-icon" viewBox="0 0 64 64" role="img" aria-label="Stylized neural-network brain icon" xmlns="http://www.w3.org/2000/svg">
       <path d="M31 12C23 5 11 11 12 22c-8 5-7 16 1 20-1 10 10 16 18 10V12Zm2 0c8-7 20-1 19 10 8 5 7 16-1 20 1 10-10 16-18 10V12Z" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linejoin="round"/>
@@ -102,6 +124,10 @@ def attribution():
 
 
 def html_shell(title, description, canonical, body):
+    """Build UTF-8 page bytes with shared styling, metadata and attribution.
+
+    Escape the text metadata here. The caller supplies the body as HTML.
+    """
     title, description, canonical = map(lambda v: html.escape(v, quote=True), (title, description, canonical))
     return f'''<!doctype html>
 <html lang="en">
@@ -138,7 +164,18 @@ small,.muted{{opacity:.8}}.tag{{display:inline-block;padding:.2rem .55rem;border
 
 
 class ProbeServer(ThreadingHTTPServer):
+    """Run each connection in its own thread and report handler failures.
+
+    The server tracks the active connection and peer address for error handling.
+    Keeping network errors local lets other connection threads continue.
+    """
+
     def handle_error(self, request, client_address):
+        """Log the active exception passed to this hook by socketserver.
+
+        Expected disconnects get a JSON event. The parent hook also prints a
+        traceback for unexpected failures so they can be diagnosed in Docker.
+        """
         error = sys.exc_info()[1]
         if isinstance(error, CONNECTION_ERRORS):
             log_error('connection_error', error, peer_ip=client_address[0])
@@ -148,33 +185,51 @@ class ProbeServer(ThreadingHTTPServer):
 
 
 class Handler(BaseHTTPRequestHandler):
+    """Serve GET and HEAD using http.server's parsed path and headers.
+
+    Each handler works on its own connection. A shared lock protects the
+    process-local sequence used by live measurement endpoints.
+    """
+
     server_version = f'MSC-Web-Freshness-Probe/{RELEASE_NUMBER}.0'
     sys_version = ''
 
     def log_message(self, fmt, *args):
+        """Suppress default text logs in favor of the probe's JSON events."""
         pass
 
     def log_error(self, fmt, *args):
-        # BaseHTTPRequestHandler consumes socket timeouts inside handle_one_request.
+        """Record timeouts that http.server catches before the server hook."""
+        # handle_one_request reports socket timeouts through this logging hook.
         if fmt == 'Request timed out: %r' and isinstance(args[0], TimeoutError):
             log_error('connection_error', args[0], peer_ip=self.client_address[0])
         else:
             super().log_error(fmt, *args)
 
     def do_GET(self):
+        """Send the selected representation with its body."""
         self.handle_probe(True)
 
     def do_HEAD(self):
+        """Run the same response logic and send only the headers."""
         self.handle_probe(False)
 
     def handle_probe(self, with_body):
+        """Route a GET or HEAD request, emit its response and log the origin event.
+
+        Set with_body for GET. Both methods compute the same representation
+        metadata. Connection write errors propagate to the HTTP error hooks.
+        """
         global sequence
+        # Use one clock reading for the response and its matching log record.
         now_ns = time.time_ns()
         now_sec = now_ns // 1_000_000_000
         path = urlsplit(self.path).path
+        # A UUID still identifies the request after the sequence resets on restart.
         rid = uuid.uuid4().hex
         status = 200
         ctype = 'text/plain; charset=utf-8'
+        # The live measurement should be regenerated on each origin request.
         cache_control = 'no-store, no-cache, max-age=0, must-revalidate'
         last_modified = None
         etag = None
@@ -194,6 +249,7 @@ class Handler(BaseHTTPRequestHandler):
             ctype = 'image/png'
             cache_control = 'public, max-age=86400'
         elif path in ('/', '/index.html'):
+            # Number live measurements without races between connection threads.
             with lock:
                 sequence += 1
                 seq = sequence
@@ -223,6 +279,7 @@ class Handler(BaseHTTPRequestHandler):
             # Timestamp in the HTML genuinely changes every time, so Last-Modified is now.
             last_modified = now_sec
         elif path == '/published.html':
+            # Keep snapshot content stable within an interval to measure indexing lag.
             snapshot = published_payload(now_sec)
             body_html = f'''<p>This page publishes a deterministic UTC snapshot at a fixed interval. It is intended for measuring search-index update delays, not network response times.</p>
 <h2>Published snapshot</h2><pre id="published-measurement">{html.escape(json.dumps(snapshot, indent=2, sort_keys=True))}</pre>
@@ -234,8 +291,9 @@ class Handler(BaseHTTPRequestHandler):
             ctype = 'text/html; charset=utf-8'
             last_modified = boundary
             etag = etag_for(body)
+            # Allow a stored snapshot to be reused only after validation.
             cache_control = 'no-cache, must-revalidate'
-            # Correct 304 behavior for conditional requests on deterministic snapshots only.
+            # ETags take precedence over If-Modified-Since when both are supplied.
             inm = self.headers.get_all('If-None-Match')
             ims = self.headers.get('If-Modified-Since')
             if inm is not None:
@@ -244,6 +302,7 @@ class Handler(BaseHTTPRequestHandler):
                 if entity_tags.strip() == '*' or etag in ENTITY_TAG.findall(entity_tags):
                     status = 304
             elif ims:
+                # Date-only requests compare against the interval boundary.
                 try:
                     since = parsedate_to_datetime(ims)
                     if since.tzinfo is None:
@@ -288,6 +347,7 @@ Sitemap: {PUBLIC_BASE_URL}/sitemap.xml
   <url><loc>{u1}</loc></url>
   <url><loc>{u2}</loc><lastmod>{lastmod_iso}</lastmod></url>
 </urlset>\n''').encode('utf-8')
+            # Revalidate so crawlers can see the current snapshot's lastmod.
             cache_control = 'no-cache, must-revalidate'
         elif path == '/healthz':
             body = b'ok\n'
@@ -297,6 +357,7 @@ Sitemap: {PUBLIC_BASE_URL}/sitemap.xml
             body = b'not found\n'
             noindex = True
 
+        # Clip and sanitize the logged value while leaving the request untouched.
         http_host = self.headers.get('Host')
         if http_host is not None:
             http_host = HOST_CONTROL_CHARS.sub('\ufffd', http_host[:512])
@@ -318,6 +379,7 @@ Sitemap: {PUBLIC_BASE_URL}/sitemap.xml
             if status != 304 and with_body:
                 self.wfile.write(body)
         finally:
+            # Keep the request ID available for correlation even if a write fails.
             log(event='request', received_utc=iso_from_ns(now_ns), method=self.command,
                 path=path, status=status, request_id=rid, sequence=seq,
                 published_utc=lastmod_iso if path == '/published.html' else None,
@@ -327,10 +389,16 @@ Sitemap: {PUBLIC_BASE_URL}/sitemap.xml
 
 
 def stop_on_sigterm(signum, frame):
+    """Give a container stop the same cleanup path as Ctrl+C."""
     raise KeyboardInterrupt
 
 
 def main():
+    """Configure logging, run the HTTP server and release resources on exit.
+
+    Invalid Syslog settings leave stdout available. HTTP startup failures
+    propagate after logging so the container still reports a failed startup.
+    """
     global syslog_output
     signal.signal(signal.SIGTERM, stop_on_sigterm)
     try:
