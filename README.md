@@ -79,7 +79,13 @@ Values are set in `compose.yaml`:
 
 The server is stateless: there is no database or persistent application state. Request counters reset when the Python process restarts.
 
-Absolute URLs in the HTML canonical links, sitemap and robots policy use the request's `Host` including an explicit port. Supply one DNS name or IP address, with brackets around IPv6 and a port from 1 to 65535 when present. A missing, duplicate or invalid Host receives HTTP `400`. The scheme comes from a matching override, a single valid `X-Forwarded-Proto` value, or `PUBLIC_DEFAULT_SCHEME`, in that order. Absent, invalid, repeated and comma-separated forwarded values are ignored.
+#### Why URL scheme overrides exist
+
+The probe serves plain HTTP. An HTTPS reverse proxy, firewall, or stunnel can terminate TLS and forward an ordinary HTTP request to it. Some proxies pass the original scheme in `X-Forwarded-Proto`. A TLS terminator such as stunnel can forward the HTTP stream without adding that header, leaving the backend unable to tell whether the public connection used HTTPS.
+
+The sitemap needs absolute URLs with the public scheme, host, and any explicit port. `URL_SCHEME_OVERRIDE` lets the operator assign the public scheme to selected hosts and ports, including wildcard patterns. When no rule matches, the probe uses a single valid `X-Forwarded-Proto` value if present, then `PUBLIC_DEFAULT_SCHEME`. The default is `http` because the probe itself serves HTTP.
+
+Absolute URLs in the HTML canonical links, sitemap and robots policy use the request's `Host` including an explicit port. Supply one DNS name or IP address, with brackets around IPv6 and a port from 1 to 65535 when present. A missing, duplicate or invalid Host receives HTTP `400`. Absent, invalid, repeated and comma-separated forwarded values are ignored.
 
 For example, `URL_SCHEME_OVERRIDE=https://example.net,https://example.net:443` covers requests on those two distinct authorities. A rule without a port matches only a Host without a port. A literal port matches exactly as supplied, while `:*` requires any explicit port. `*.example.net` covers subdomains at any depth, and the apex requires its own rule. Host matching is case-insensitive. The emitted URL keeps the received spelling and explicit port.
 
