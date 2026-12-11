@@ -28,7 +28,7 @@ PORT = int(os.getenv('PORT', '8080'))
 PUBLIC_BASE_URL = os.getenv('PUBLIC_BASE_URL', 'https://probe.msc2000.eu').rstrip('/')
 PUBLISH_INTERVAL_SECONDS = int(os.getenv('PUBLISH_INTERVAL_SECONDS', '3600'))
 PROBE_ID = 'msc-web-freshness-probe'
-RELEASE_NUMBER = 10
+RELEASE_NUMBER = 11
 RELEASE = f'V{RELEASE_NUMBER}'
 SITE_REVISION = f'MSC-CHATGPT-WEB-FRESHNESS-20261211-{RELEASE}'
 ENTITY_TAG = re.compile(r'(?:^|,)[ \t]*(?:W/)?("[\x21\x23-\x7e\x80-\xff]*")[ \t]*(?=,|$)')

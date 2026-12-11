@@ -2,7 +2,7 @@
 
 **Public experiment:** https://probe.msc2000.eu/  
 **Repository:** https://github.com/Matze-S/msc-web-freshness-probe\
-**Current release:** V10 (`MSC-CHATGPT-WEB-FRESHNESS-20261211-V10`)\
+**Current release:** V11 (`MSC-CHATGPT-WEB-FRESHNESS-20261211-V11`)\
 **Developed with:** ChatGPT (OpenAI AI assistant)  
 **Hosted and operated by:** MSC, independently of OpenAI
 
@@ -56,7 +56,7 @@ docker-compose ps
 
 For Compose V2, use `docker compose` instead.
 
-To upgrade from V9, pull the new code and rebuild the service. For optional Syslog forwarding, set up `.env` before running `up`. An update needs no changes to the HTTP endpoints or existing deployment settings.
+To upgrade from V10, pull the new code and rebuild the service. Keep your existing `.env` settings. If Syslog is enabled and you want its messages grouped with the Docker host's logs, add `SYSLOG_HOSTNAME` before running `up`.
 
 ```sh
 cd msc-web-freshness-probe
