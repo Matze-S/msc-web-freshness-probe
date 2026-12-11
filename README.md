@@ -1,7 +1,8 @@
 # MSC Web Freshness Probe
 
 **Public experiment:** https://probe.msc2000.eu/  
-**Current release:** V9 (`MSC-CHATGPT-WEB-FRESHNESS-20261210-V9`)\
+**Repository:** https://github.com/Matze-S/msc-web-freshness-probe\
+**Current release:** V10 (`MSC-CHATGPT-WEB-FRESHNESS-20261211-V10`)\
 **Developed with:** ChatGPT (OpenAI AI assistant)  
 **Hosted and operated by:** MSC, independently of OpenAI
 
@@ -38,11 +39,11 @@ The measurement payloads identify the probe as `msc-web-freshness-probe` and rep
 | `/msc-logo.png` | MSC branding | Static image |
 | `/mascot-v6.webp` | Small playful brain mascot in the footer | Static image |
 
-Site styling is intentionally small and server-rendered, without JavaScript or third-party resources. The current visible revision marker is `MSC-CHATGPT-WEB-FRESHNESS-20261210-V9`.
+Site styling is intentionally small and server-rendered, without JavaScript or third-party resources.
 
-## Running on Docker / Debian i386
+## Running on Docker and Debian
 
-The reference deployment is a **Debian 12 i386** virtual machine using Docker Engine 20.10 and legacy **`docker-compose` 1.29.2**. The lightweight server uses Python's standard library and listens on **HTTP port 8080**. The public HTTPS connection is terminated by the operator's reverse proxy / WatchGuard, which routes requests to the container.
+The reference deployment uses **Debian 12**, Docker Engine 20.10 and **`docker-compose` 1.29.2**. The server uses Python 3's standard library and listens on **HTTP port 8080**. A WatchGuard firewall or other reverse proxy can terminate public HTTPS and forward HTTP to the container.
 
 After cloning the repository:
 
@@ -55,7 +56,7 @@ docker-compose ps
 
 For Compose V2, use `docker compose` instead.
 
-To update after a new commit:
+To upgrade from V9, pull the new code and rebuild the service. For optional Syslog forwarding, set up `.env` before running `up`. An update needs no changes to the HTTP endpoints or existing deployment settings.
 
 ```sh
 cd msc-web-freshness-probe
@@ -63,7 +64,7 @@ git pull --ff-only
 docker-compose up -d --build
 ```
 
-The Compose configuration publishes port 8080, runs the process as a non-root user, uses a read-only container filesystem and rotates Docker JSON logs. For internet use, configure DNS, TLS offloading and firewall/routing on your own infrastructure.
+Compose publishes port 8080, runs the process as a non-root user, uses a read-only container filesystem and rotates Docker JSON logs. The `unless-stopped` restart policy brings the container back when Docker starts after a reboot, unless the container was stopped manually.
 
 ### Configuration
 
@@ -74,6 +75,22 @@ Values are set in `compose.yaml`:
 - `PUBLISH_INTERVAL_SECONDS=3600`: periodically published content interval (seconds).
 
 The server is stateless: there is no database or persistent application state. Request counters reset when the Python process restarts.
+
+### Optional Syslog forwarding
+
+Copy `.env.example` to `.env` next to `compose.yaml`. The local file is ignored by Git and excluded from the Docker build context. Set `SYSLOG_HOST` to the receiver's DNS name or IP address and enable forwarding with `SYSLOG_ENABLED=true`. Compose reads the file when creating the container. Run `docker-compose up -d` after changing it. A reboot or container restart reuses the environment saved in the existing container.
+
+| Setting | Default | Purpose |
+| --- | --- | --- |
+| `SYSLOG_ENABLED` | `false` | Enable forwarding with `true`. |
+| `SYSLOG_HOST` | Empty | Receiver's DNS name or IP address. Required when enabled. |
+| `SYSLOG_PORT` | `514` | Receiver port. |
+| `SYSLOG_PROTOCOL` | `udp` | UDP or TCP. TCP uses octet-counted framing (RFC 6587). |
+| `SYSLOG_TAG` | `msc-web-freshness-probe` | Syslog application name, up to 48 printable ASCII characters without spaces. |
+
+An application worker forwards the same JSON events as RFC 5424 messages under the configured tag. Docker keeps its rotating `json-file` driver, so `docker-compose logs` remains available. The Docker Syslog driver can prevent startup when a TCP receiver is unreachable, even in non-blocking mode.
+
+Forwarding is best effort over plain UDP or TCP. HTTP requests and stdout logging continue during an outage. Invalid settings and detected forwarding errors appear in local logs. The worker skips forwarding for five seconds after a transport error, then retries on a new event. A full queue or JSON record above 65,000 bytes also skips forwarding while leaving stdout intact. UDP has no delivery acknowledgement, so a missing receiver may go undetected.
 
 ## Verification
 
@@ -88,7 +105,9 @@ docker-compose logs --tail=30
 
 For a public check, replace `http://127.0.0.1:8080` with `https://probe.msc2000.eu`.
 
-Each origin request is logged as a JSON event including UTC receipt time, URL path, status, request ID, process-local sequence (when applicable), client address and User-Agent. For accurate attribution of crawlers, compare source addresses with official provider-published ranges; the User-Agent field alone can be spoofed. Forwarded-IP headers should only be trusted if set by a trusted proxy.
+Each origin request is logged as a JSON event including UTC receipt time, URL path, status, request ID, process-local sequence (when applicable), client address and User-Agent. The `http_host` field contains the received HTTP `Host` header, including a port when present. It is `null` if missing. Logging clips the value to 512 characters and replaces control characters. Forwarded-IP headers should only be trusted if set by a trusted proxy. For crawler attribution, compare source addresses with official provider-published ranges.
+
+Startup, orderly shutdown and errors produce structured events with the release and build marker. TCP resets, aborted connections, broken pipes and socket timeouts produce a `connection_error` event with the peer address and error details. Unexpected handler failures produce a `handler_error` event and a Python traceback in the local container logs.
 
 ## Searching and indexing
 

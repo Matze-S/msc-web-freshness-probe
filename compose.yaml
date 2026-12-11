@@ -1,9 +1,9 @@
-# Compatible with docker-compose 1.29.2 and Docker Engine 20.10 on Debian 12 i386.
+# Compatible with docker-compose 1.29.2 and Docker Engine 20.10 on Debian 12.
 version: '2.4'
 services:
   web-freshness-probe:
     build: .
-    image: msc-web-freshness-probe:9.0
+    image: msc-web-freshness-probe:10.0
     platform: linux/386
     container_name: msc-web-freshness-probe
     restart: unless-stopped
@@ -11,6 +11,11 @@ services:
       PORT: "8080"
       PUBLIC_BASE_URL: "https://probe.msc2000.eu"
       PUBLISH_INTERVAL_SECONDS: "3600"
+      SYSLOG_ENABLED: "${SYSLOG_ENABLED:-false}"
+      SYSLOG_HOST: "${SYSLOG_HOST:-}"
+      SYSLOG_PORT: "${SYSLOG_PORT:-514}"
+      SYSLOG_PROTOCOL: "${SYSLOG_PROTOCOL:-udp}"
+      SYSLOG_TAG: "${SYSLOG_TAG:-msc-web-freshness-probe}"
     ports:
       - "8080:8080"
     read_only: true
