@@ -30,7 +30,6 @@ services:
     pids_limit: 64
     mem_limit: 96m
     logging:
-      driver: json-file
+      driver: journald
       options:
-        max-size: "5m"
-        max-file: "3"
+        tag: "msc-web-freshness-probe"
