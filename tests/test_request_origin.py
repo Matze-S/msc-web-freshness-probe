@@ -129,6 +129,95 @@ class RequestOriginTests(unittest.TestCase):
                     self.assertEqual(event['effective_scheme'], 'https')
                     self.assertEqual(event['scheme_source'], 'default')
 
+    def test_exact_override_preserves_explicit_ports_and_observed_headers(self):
+        """Treat no port and each literal port as separate routing conditions."""
+        rules = server.parse_scheme_overrides('https://probeplus.example.net,http://probeplus.example.net:443')
+        cases = (
+            ('ProbePlus.Example.Net', 'http', 'https', 'https://probeplus.example.net', 'override'),
+            ('probeplus.example.net:443', 'https', 'http', 'http://probeplus.example.net:443', 'override'),
+            ('probeplus.example.net:0443', 'https', 'https', None, 'x-forwarded-proto'),
+            ('probeplus.example.net:80', None, 'http', None, 'default'),
+            ('other.example.net', 'https', 'https', None, 'x-forwarded-proto'),
+        )
+        with http_origin() as (port, logs), patch.multiple(server, SCHEME_OVERRIDES=rules,
+                                                          PUBLIC_DEFAULT_SCHEME='http'):
+            for host, proto, scheme, rule, source in cases:
+                with self.subTest(host=host, proto=proto):
+                    fields = {'Host': host}
+                    if proto is not None:
+                        fields['X-Forwarded-Proto'] = proto
+                    status, headers, body = request(port, '/robots.txt', **fields)
+                    self.assertEqual(status, 200)
+                    self.assertIn(f'Sitemap: {scheme}://{host}/sitemap.xml\n'.encode(), body)
+                    event = request_event(logs, headers)
+                    self.assertEqual(event['http_host'], host)
+                    self.assertEqual(event['forwarded_proto'], proto)
+                    self.assertEqual(event['forwarded_proto_status'], 'missing' if proto is None else 'valid')
+                    self.assertEqual(event['scheme_source'], source)
+                    self.assertEqual(event['scheme_override_matched'], rule is not None)
+                    self.assertEqual(event['scheme_override_rule'], rule)
+
+    def test_wildcards_and_conflicts_choose_the_most_specific_rule(self):
+        """Keep hostname and port wildcards independent, with stable ties."""
+        rules = server.parse_scheme_overrides(
+            'https://*.example.net,http://*.example.net:*,https://*.edge.example.net:*,'
+            'http://probe.edge.example.net:*,https://probe.edge.example.net:443,'
+            'http://probe.edge.example.net:443,https://[2001:db8::1]:*'
+        )
+        cases = (
+            ('example.net', None),
+            ('example.net:443', None),
+            ('lookalikeexample.net', None),
+            ('nested.edge.example.net', 'https://*.example.net'),
+            ('any.example.net:8443', 'http://*.example.net:*'),
+            ('nested.edge.example.net:8443', 'https://*.edge.example.net:*'),
+            ('probe.edge.example.net:8443', 'http://probe.edge.example.net:*'),
+            ('probe.edge.example.net:443', 'https://probe.edge.example.net:443'),
+            ('[2001:DB8::1]:443', 'https://[2001:db8::1]:*'),
+            ('[2001:db8::1]', None),
+        )
+        with http_origin() as (port, logs), patch.object(server, 'SCHEME_OVERRIDES', rules):
+            for host, rule in cases:
+                with self.subTest(host=host):
+                    status, headers, _ = request(port, '/published.html', Host=host,
+                                                 **{'X-Forwarded-Proto': 'http, https'})
+                    self.assertEqual(status, 200)
+                    event = request_event(logs, headers)
+                    self.assertEqual(event['scheme_override_rule'], rule)
+                    self.assertEqual(event['forwarded_proto_status'], 'ambiguous')
+                    self.assertEqual(event['scheme_source'], 'override' if rule else 'default')
+
+            status, headers, _ = raw_request(port, [b'Host: foo.example.net', b'Host: probe.edge.example.net:443'])
+            self.assertEqual(status, 400)
+            self.assertFalse(request_event(logs, headers)['scheme_override_matched'])
+
+    def test_override_changes_the_snapshot_etag_only_if_the_url_changes(self):
+        """Validate the response bytes, even if the raw forwarded hint varies."""
+        base = {'Host': 'probeplus.example.net', 'X-Forwarded-Proto': 'http'}
+        boundary = server.published_at(1797004800)
+        with http_origin() as (port, _), patch.object(server.time, 'time_ns', return_value=(boundary + 5) * 10**9):
+            _, old, _ = request(port, '/published.html', **base)
+            rules = server.parse_scheme_overrides('https://probeplus.example.net')
+            with patch.object(server, 'SCHEME_OVERRIDES', rules):
+                status, new, body = request(port, '/published.html', **base, **{'If-None-Match': old['ETag']})
+                self.assertEqual(status, 200)
+                self.assertNotEqual(new['ETag'], old['ETag'])
+                self.assertEqual(PageLinks(body).canonicals, ['https://probeplus.example.net/published.html'])
+                status, cached, body = request(port, '/published.html', Host=base['Host'], **{
+                    'X-Forwarded-Proto': 'https', 'If-None-Match': new['ETag'],
+                })
+                self.assertEqual((status, cached['ETag'], body), (304, new['ETag'], b''))
+
+    def test_override_configuration_rejects_invalid_rules(self):
+        """Fail early for unsupported schemes, malformed authorities or wildcards."""
+        self.assertEqual(server.parse_scheme_overrides('  '), ())
+        for invalid in ('ftp://example.net', 'https://example.net:0', 'https://example.net/path',
+                        'https://user@example.net', 'https://*example.net', 'https://*.example.*',
+                        'https://*.192.0.2.1', 'https://*.[2001:db8::1]', 'https://example.net:443:*',
+                        'https://example.net,', 'https://example.net\nInjected'):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, 'URL_SCHEME_OVERRIDE rule'):
+                server.parse_scheme_overrides(invalid)
+
     def test_bad_host_and_target_have_controlled_errors_and_request_logs(self):
         """Reject malformed or ambiguous authorities with a logged HTTP 400."""
         cases = (
@@ -193,6 +282,7 @@ class RequestOriginTests(unittest.TestCase):
         """Check actual environment parsing in a fresh Python process."""
         env = dict(os.environ)
         env.pop('PUBLIC_DEFAULT_SCHEME', None)
+        env.pop('URL_SCHEME_OVERRIDE', None)
         command = [sys.executable, '-B', '-c', 'import server; print(server.PUBLIC_DEFAULT_SCHEME)']
         self.assertEqual(subprocess.check_output(command, env=env, text=True).strip(), 'http')
         env['PUBLIC_DEFAULT_SCHEME'] = 'https'
@@ -201,14 +291,21 @@ class RequestOriginTests(unittest.TestCase):
         result = subprocess.run(command, env=env, capture_output=True, text=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('PUBLIC_DEFAULT_SCHEME must be http or https', result.stderr)
+        env['PUBLIC_DEFAULT_SCHEME'] = 'http'
+        env['URL_SCHEME_OVERRIDE'] = 'https://probeplus.example.net:443'
+        command[-1] = 'import server; print(server.SCHEME_OVERRIDES[0].text)'
+        self.assertEqual(subprocess.check_output(command, env=env, text=True).strip(), env['URL_SCHEME_OVERRIDE'])
 
     def test_syslog_forwards_the_same_event_as_stdout(self):
         """Verify new request fields survive both transport formats verbatim."""
+        rule = 'https://probeplus.msc2000.eu'
+        overrides = server.parse_scheme_overrides(rule)
         for format_name in ('rfc3164', 'rfc5424'):
             with self.subTest(format=format_name), forwarding('udp', SYSLOG_FORMAT=format_name) as (sink, worker, errors):
-                with http_origin() as (port, logs), patch.object(server, 'syslog_output', worker):
+                with http_origin() as (port, logs), patch.multiple(server, syslog_output=worker,
+                                                                  SCHEME_OVERRIDES=overrides):
                     status, headers, body = request(port, '/timestamp.json',
-                                                    Host='probeplus.msc2000.eu', **{'X-Forwarded-Proto': 'https'})
+                                                    Host='probeplus.msc2000.eu', **{'X-Forwarded-Proto': 'http'})
                     event = request_event(logs, headers)
                     wire = sink.recv(2048).decode('ascii')
                     self.assertEqual(json.loads(wire[wire.index('{'):]), event)
@@ -220,4 +317,6 @@ class RequestOriginTests(unittest.TestCase):
                     self.assertEqual(measurement['origin_utc'], event['received_utc'])
                     self.assertEqual(measurement['sequence'], event['sequence'])
                     self.assertEqual(event['effective_base_url'], 'https://probeplus.msc2000.eu')
+                    self.assertEqual(event['forwarded_proto'], 'http')
+                    self.assertEqual(event['scheme_override_rule'], rule)
                     self.assertEqual(errors, [])

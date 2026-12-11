@@ -22,6 +22,7 @@ from datetime import datetime, timezone
 from email.utils import formatdate
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from ipaddress import IPv4Address, IPv6Address
+from typing import NamedTuple, Optional
 from urllib.parse import urlsplit
 from xml.sax.saxutils import escape as xml_escape
 
@@ -111,8 +112,8 @@ def log_error(event, error, *, forward=True, **fields):
         message=getattr(error, 'strerror', None) or str(error), **fields)
 
 
-def valid_host(authority):
-    """Validate a DNS or IP authority while preserving the supplied spelling.
+def host_parts(authority):
+    """Return the original host and optional port, or None for invalid syntax.
 
     Accept an optional port and require brackets around IPv6. The result will
     appear in links, so reject URL delimiters, credentials and control
@@ -121,16 +122,16 @@ def valid_host(authority):
     # A 253-character DNS name can add a root dot, colon and five port digits.
     match = HOST_AUTHORITY.fullmatch(authority) if len(authority) <= 260 else None
     if match is None:
-        return False
+        return None
     name, port = match.groups()
     if port is not None and not 1 <= int(port) <= 65535:
-        return False
+        return None
     if name.startswith('['):
         try:
             IPv6Address(name[1:-1])
         except ValueError:
-            return False
-        return True
+            return None
+        return match.groups()
     # A trailing root dot is valid in a DNS name and remains in the URL.
     name = name.removesuffix('.')
     labels = name.split('.')
@@ -138,9 +139,74 @@ def valid_host(authority):
         try:
             IPv4Address(name)
         except ValueError:
+            return None
+        return match.groups()
+    if len(name) <= 253 and all(DNS_LABEL.fullmatch(label) for label in labels):
+        return match.groups()
+    return None
+
+
+class SchemeOverride(NamedTuple):
+    """A URL-only policy for one host pattern and an explicit port condition.
+
+    Keep the original rule text for the origin log and the lowercased host
+    pattern for matching. A rule supplies no evidence about transport TLS.
+    """
+
+    scheme: str
+    host: str
+    port: Optional[str]
+    text: str
+
+    def matches(self, host, port):
+        """Match the authority without treating missing or default ports as equal."""
+        if self.port == '*':
+            if port is None:
+                return False
+        elif self.port != port:
             return False
-        return True
-    return len(name) <= 253 and all(DNS_LABEL.fullmatch(label) for label in labels)
+        if self.host.startswith('*.'):
+            # Keep the dot in the suffix so a wildcard covers subdomains,
+            # including nested ones, but cannot match the apex or a lookalike.
+            return host.endswith(self.host[1:])
+        return host == self.host
+
+
+def parse_scheme_overrides(value):
+    """Validate the configured rules once and return them in matching order.
+
+    Prefer an exact hostname, then the longest matching wildcard suffix,
+    then a literal port over :* for the same host pattern. Equal matches use
+    the first configured rule. Invalid nonempty settings fail at startup so
+    the operator can correct them before the service advertises URLs.
+    """
+    if not value.strip():
+        return ()
+
+    rules = []
+    for index, entry in enumerate(value.split(','), start=1):
+        rule = entry.strip()
+        scheme, _, pattern = rule.partition('://')
+        wildcard_host = pattern.startswith('*.')
+        wildcard_port = pattern.endswith(':*')
+        parts = host_parts(pattern.removeprefix('*.').removesuffix(':*'))
+        if scheme.lower() not in ('http', 'https') or parts is None:
+            raise ValueError(f'Invalid URL_SCHEME_OVERRIDE rule {index}: expected http(s)://host[:port]')
+        host, port = parts
+        if wildcard_host and (host.startswith('[') or host.replace('.', '').isdigit()):
+            raise ValueError(f'Invalid URL_SCHEME_OVERRIDE rule {index}: *. requires a DNS suffix')
+        if wildcard_port and port is not None:
+            raise ValueError(f'Invalid URL_SCHEME_OVERRIDE rule {index}: specify only one port pattern')
+        rules.append(SchemeOverride(scheme.lower(), ('*.' if wildcard_host else '') + host.lower(),
+                                    '*' if wildcard_port else port, rule))
+
+    # Sort once at startup. Python's stable sort preserves the configured
+    # order for equally specific rules, even with reverse ordering.
+    return tuple(sorted(rules, key=lambda rule: (not rule.host.startswith('*.'),
+                                                 len(rule.host), rule.port != '*'), reverse=True))
+
+
+SCHEME_OVERRIDES = parse_scheme_overrides(os.getenv('URL_SCHEME_OVERRIDE', ''))
 
 
 def request_origin(headers):
@@ -149,18 +215,21 @@ def request_origin(headers):
     Keep the complete validated authority including any explicit port, since
     multiple entry points can reach the same process. Use a single recognized
     X-Forwarded-Proto value when present because a TLS-terminating proxy may
-    speak plain HTTP to this server. Ports alone do not identify that scheme.
+    speak plain HTTP to this server. An operator rule takes priority for
+    offloaders that cannot supply a header. Parse the header even then so the
+    log shows what actually arrived. Ports alone do not identify a scheme.
     These client-influenceable headers only control generated URL metadata.
     """
     hosts = headers.get_all('Host', ())
     http_host = HOST_CONTROL_CHARS.sub('\ufffd', hosts[0][:512]) if hosts else None
     authority = hosts[0].strip(' \t') if len(hosts) == 1 else ''
+    parts = host_parts(authority)
     if not hosts:
         host_status = 'missing'
     elif len(hosts) > 1:
         host_status = 'ambiguous'
     else:
-        host_status = 'valid' if valid_host(authority) else 'invalid'
+        host_status = 'valid' if parts is not None else 'invalid'
 
     forwarded = headers.get_all('X-Forwarded-Proto', ())
     # Preserve observed values in JSON up to a log size limit. Validate the
@@ -181,6 +250,15 @@ def request_origin(headers):
         else:
             proto_status = 'invalid'
 
+    override = None
+    if parts is not None:
+        host, port = parts
+        host = host.lower()
+        override = next((rule for rule in SCHEME_OVERRIDES if rule.matches(host, port)), None)
+        if override is not None:
+            scheme = override.scheme
+            scheme_source = 'override'
+
     return {
         'http_host': http_host,
         'host_status': host_status,
@@ -188,6 +266,8 @@ def request_origin(headers):
         'forwarded_proto_status': proto_status,
         'effective_scheme': scheme,
         'scheme_source': scheme_source,
+        'scheme_override_matched': override is not None,
+        'scheme_override_rule': override.text if override is not None else None,
         'effective_base_url': f'{scheme}://{authority}' if host_status == 'valid' else None,
     }
 

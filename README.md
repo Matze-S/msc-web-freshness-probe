@@ -58,7 +58,7 @@ docker-compose ps
 
 For Compose V2, use `docker compose` instead.
 
-To upgrade from V12, pull the new code and rebuild the service. Remove any old `PUBLIC_BASE_URL` setting. Keep your Syslog settings. If your HTTPS proxy path omits `X-Forwarded-Proto`, you can set `PUBLIC_DEFAULT_SCHEME=https` in `.env` before recreating the container. The fallback applies to every request that lacks a valid forwarded scheme, including direct requests.
+To upgrade from V12, pull the new code and rebuild the service. Remove any old `PUBLIC_BASE_URL` setting. Keep your Syslog settings. For an HTTPS offloader that omits `X-Forwarded-Proto`, configure `URL_SCHEME_OVERRIDE` in `.env` for the authorities served by that offloader before recreating the container.
 
 ```sh
 cd msc-web-freshness-probe
@@ -74,13 +74,18 @@ Values are set in `compose.yaml`:
 
 - `PORT=8080`: internal HTTP listen port.
 - `PUBLIC_DEFAULT_SCHEME=http`: fallback URL scheme. Set `http` or `https` in `.env`.
+- `URL_SCHEME_OVERRIDE=`: optional comma-separated scheme rules for particular hosts and ports.
 - `PUBLISH_INTERVAL_SECONDS=3600`: periodically published content interval (seconds).
 
 The server is stateless: there is no database or persistent application state. Request counters reset when the Python process restarts.
 
-Absolute URLs in the HTML canonical links, sitemap and robots policy use the request's `Host` including an explicit port. Supply one DNS name or IP address, with brackets around IPv6 and a port from 1 to 65535 when present. A missing, duplicate or invalid Host receives HTTP `400`. For the scheme, a single `X-Forwarded-Proto` value of `http` or `https` takes precedence. The fallback applies when the header is absent, invalid, repeated or comma-separated. The port does not determine the scheme.
+Absolute URLs in the HTML canonical links, sitemap and robots policy use the request's `Host` including an explicit port. Supply one DNS name or IP address, with brackets around IPv6 and a port from 1 to 65535 when present. A missing, duplicate or invalid Host receives HTTP `400`. The scheme comes from a matching override, a single valid `X-Forwarded-Proto` value, or `PUBLIC_DEFAULT_SCHEME`, in that order. Absent, invalid, repeated and comma-separated forwarded values are ignored.
 
-These headers control the URLs published by the experiment. They do not establish identity or confer access. URL-producing responses send `Vary: X-Forwarded-Proto` so an HTTP cache can distinguish representations selected by that header.
+For example, `URL_SCHEME_OVERRIDE=https://example.net,https://example.net:443` covers requests on those two distinct authorities. A rule without a port matches only a Host without a port. A literal port matches exactly as supplied, while `:*` requires any explicit port. `*.example.net` covers subdomains at any depth, and the apex requires its own rule. Host matching is case-insensitive. The emitted URL keeps the received spelling and explicit port.
+
+For overlapping rules, exact hostnames win over wildcards, then longer wildcard suffixes win over shorter ones. For the same host pattern, a literal port wins over `:*`. Rules of equal specificity use the order in `.env`. Invalid rules fail startup with the rule number. Recreate the container after changing `.env`.
+
+These settings and headers control the URLs published by the experiment. An override records operator intent and cannot establish that the connection used TLS. URL-producing responses send `Vary: X-Forwarded-Proto` so an HTTP cache can distinguish representations selected by that header.
 
 ### Optional Syslog forwarding
 
@@ -123,7 +128,7 @@ Run the local regression tests with `python3 -B -m unittest discover -s tests`.
 
 Each origin request is logged as a JSON event including UTC receipt time, URL path, status, request ID, process-local sequence (when applicable), client address and User-Agent. The `http_host` field contains the received HTTP `Host` header, including a port when present. It is `null` if missing. Logging clips the value to 512 characters and replaces control characters. Forwarded-IP headers should only be trusted if set by a trusted proxy. For crawler attribution, compare source addresses with official provider-published ranges.
 
-The same event records `forwarded_proto` (received value or `null`, clipped to 512 characters), `effective_scheme`, `scheme_source` (`x-forwarded-proto` or `default`) and `effective_base_url`. The `host_status` and `forwarded_proto_status` fields distinguish `valid`, `missing`, `invalid` and `ambiguous` headers. For rejected Host values, `effective_base_url` is `null` and the event still has a request ID. The startup event reports `public_default_scheme` and has `public_base_url: null` because the public URL depends on each request.
+The same event records `forwarded_proto` (received value or `null`, clipped to 512 characters), `effective_scheme`, `scheme_source` (`override`, `x-forwarded-proto` or `default`) and `effective_base_url`. It also records `scheme_override_matched` and the selected `scheme_override_rule`, or `null` when no rule matched. The `host_status` and `forwarded_proto_status` fields distinguish `valid`, `missing`, `invalid` and `ambiguous` headers, including when an override wins. For rejected Host values, `effective_base_url` is `null` and the event still has a request ID. The startup event reports `public_default_scheme` and has `public_base_url: null` because the public URL depends on each request.
 
 Startup, orderly shutdown and errors produce structured events with the release and build marker. TCP resets, aborted connections, broken pipes and socket timeouts produce a `connection_error` event with the peer address and error details. Unexpected handler failures produce a `handler_error` event and a Python traceback in the local container logs.
 
