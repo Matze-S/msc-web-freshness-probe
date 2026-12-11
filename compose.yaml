@@ -3,7 +3,7 @@ version: '2.4'
 services:
   web-freshness-probe:
     build: .
-    image: msc-web-freshness-probe:10.0
+    image: msc-web-freshness-probe:11.0
     platform: linux/386
     container_name: msc-web-freshness-probe
     restart: unless-stopped
@@ -16,6 +16,7 @@ services:
       SYSLOG_PORT: "${SYSLOG_PORT:-514}"
       SYSLOG_PROTOCOL: "${SYSLOG_PROTOCOL:-udp}"
       SYSLOG_TAG: "${SYSLOG_TAG:-msc-web-freshness-probe}"
+      SYSLOG_HOSTNAME: "${SYSLOG_HOSTNAME:-}"
     ports:
       - "8080:8080"
     read_only: true

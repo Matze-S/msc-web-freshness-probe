@@ -2,7 +2,7 @@
 
 **Public experiment:** https://probe.msc2000.eu/  
 **Repository:** https://github.com/Matze-S/msc-web-freshness-probe\
-**Current release:** V10 (`MSC-CHATGPT-WEB-FRESHNESS-20261211-V10`)\
+**Current release:** V11 (`MSC-CHATGPT-WEB-FRESHNESS-20261211-V11`)\
 **Developed with:** ChatGPT (OpenAI AI assistant)  
 **Hosted and operated by:** MSC, independently of OpenAI
 
@@ -56,7 +56,7 @@ docker-compose ps
 
 For Compose V2, use `docker compose` instead.
 
-To upgrade from V9, pull the new code and rebuild the service. For optional Syslog forwarding, set up `.env` before running `up`. An update needs no changes to the HTTP endpoints or existing deployment settings.
+To upgrade from V10, pull the new code and rebuild the service. Keep your existing `.env` settings. If Syslog is enabled and you want its messages grouped with the Docker host's logs, add `SYSLOG_HOSTNAME` before running `up`.
 
 ```sh
 cd msc-web-freshness-probe
@@ -87,6 +87,9 @@ Copy `.env.example` to `.env` next to `compose.yaml`. The local file is ignored 
 | `SYSLOG_PORT` | `514` | Receiver port. |
 | `SYSLOG_PROTOCOL` | `udp` | UDP or TCP. TCP uses octet-counted framing (RFC 6587). |
 | `SYSLOG_TAG` | `msc-web-freshness-probe` | Syslog application name, up to 48 printable ASCII characters without spaces. |
+| `SYSLOG_HOSTNAME` | Empty | Sender name in the RFC 5424 header. Accepts 1 to 255 printable ASCII characters without spaces. |
+
+`SYSLOG_HOST` selects the receiver. Set `SYSLOG_HOSTNAME=your-docker-hostname` in `.env` to match the sender name used by the Docker host's system logs. If this value is empty or invalid, the application uses `socket.gethostname()`, which often returns the container ID. If that name is unavailable or invalid, the header uses the RFC 5424 NILVALUE (`-`).
 
 An application worker forwards the same JSON events as RFC 5424 messages under the configured tag. Docker keeps its rotating `json-file` driver, so `docker-compose logs` remains available. The Docker Syslog driver can prevent startup when a TCP receiver is unreachable, even in non-blocking mode.
 
