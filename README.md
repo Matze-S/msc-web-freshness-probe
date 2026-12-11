@@ -2,7 +2,7 @@
 
 **Public experiment:** https://probe.msc2000.eu/  
 **Repository:** https://github.com/Matze-S/msc-web-freshness-probe\
-**Current release:** V12 (`MSC-CHATGPT-WEB-FRESHNESS-20261211-V12`)\
+**Current release:** V13 (`MSC-CHATGPT-WEB-FRESHNESS-20261211-V13`)\
 **Developed with:** ChatGPT (OpenAI AI assistant)  
 **Hosted and operated by:** MSC, independently of OpenAI
 
@@ -41,7 +41,7 @@ The measurement payloads identify the probe as `msc-web-freshness-probe` and rep
 
 Site styling is intentionally small and server-rendered, without JavaScript or third-party resources.
 
-Snapshot revalidation uses `If-None-Match`. A request with only `If-Modified-Since` receives the current snapshot because a release can change its content within the same publication interval. The snapshot's published UTC timestamp and the sitemap's `lastmod` still mark the start of that interval.
+Snapshot revalidation uses `If-None-Match`. The ETag includes the rendered canonical URL, so different hosts or schemes have separate validators. A request with only `If-Modified-Since` receives the current snapshot because a release can change its content within the same publication interval. The snapshot's published UTC timestamp and the sitemap's `lastmod` still mark the start of that interval.
 
 ## Running on Docker and Debian
 
@@ -58,7 +58,7 @@ docker-compose ps
 
 For Compose V2, use `docker compose` instead.
 
-To upgrade from V11, pull the new code and rebuild the service. Keep your existing `.env` settings. Set `SYSLOG_FORMAT=rfc3164` and `SYSLOG_PROTOCOL=udp` before running `up` if your receiver expects BSD Syslog.
+To upgrade from V12, pull the new code and rebuild the service. Remove any old `PUBLIC_BASE_URL` setting. Keep your Syslog settings. For an HTTPS offloader that omits `X-Forwarded-Proto`, configure `URL_SCHEME_OVERRIDE` in `.env` for the authorities served by that offloader before recreating the container.
 
 ```sh
 cd msc-web-freshness-probe
@@ -66,17 +66,32 @@ git pull --ff-only
 docker-compose up -d --build
 ```
 
-Compose publishes port 8080, runs the process as a non-root user, uses a read-only container filesystem and rotates Docker JSON logs. The `unless-stopped` restart policy brings the container back when Docker starts after a reboot, unless the container was stopped manually.
+Compose publishes port 8080, runs the process as a non-root user, uses a read-only container filesystem and sends container logs to the systemd journal through Docker's `journald` driver. The `unless-stopped` restart policy brings the container back when Docker starts after a reboot, unless the container was stopped manually.
 
 ### Configuration
 
 Values are set in `compose.yaml`:
 
 - `PORT=8080`: internal HTTP listen port.
-- `PUBLIC_BASE_URL=https://probe.msc2000.eu`: canonical URL used in sitemap and links.
+- `PUBLIC_DEFAULT_SCHEME=http`: fallback URL scheme. Set `http` or `https` in `.env`.
+- `URL_SCHEME_OVERRIDE=`: optional comma-separated scheme rules for particular hosts and ports.
 - `PUBLISH_INTERVAL_SECONDS=3600`: periodically published content interval (seconds).
 
 The server is stateless: there is no database or persistent application state. Request counters reset when the Python process restarts.
+
+#### Why URL scheme overrides exist
+
+The probe serves plain HTTP. An HTTPS reverse proxy, firewall, or stunnel can terminate TLS and forward an ordinary HTTP request to it. Some proxies pass the original scheme in `X-Forwarded-Proto`. A TLS terminator such as stunnel can forward the HTTP stream without adding that header, leaving the backend unable to tell whether the public connection used HTTPS.
+
+The sitemap needs absolute URLs with the public scheme, host, and any explicit port. `URL_SCHEME_OVERRIDE` lets the operator assign the public scheme to selected hosts and ports, including wildcard patterns. When no rule matches, the probe uses a single valid `X-Forwarded-Proto` value if present, then `PUBLIC_DEFAULT_SCHEME`. The default is `http` because the probe itself serves HTTP.
+
+Absolute URLs in the HTML canonical links, sitemap and robots policy use the request's `Host` including an explicit port. Supply one DNS name or IP address, with brackets around IPv6 and a port from 1 to 65535 when present. A missing, duplicate or invalid Host receives HTTP `400`. Absent, invalid, repeated and comma-separated forwarded values are ignored.
+
+For example, `URL_SCHEME_OVERRIDE=https://example.net,https://example.net:443` covers requests on those two distinct authorities. A rule without a port matches only a Host without a port. A literal port matches exactly as supplied, while `:*` requires any explicit port. `*.example.net` covers subdomains at any depth, and the apex requires its own rule. Host matching is case-insensitive. The emitted URL keeps the received spelling and explicit port.
+
+For overlapping rules, exact hostnames win over wildcards, then longer wildcard suffixes win over shorter ones. For the same host pattern, a literal port wins over `:*`. Rules of equal specificity use the order in `.env`. Invalid rules fail startup with the rule number. Recreate the container after changing `.env`.
+
+These settings and headers control the URLs published by the experiment. An override records operator intent and cannot establish that the connection used TLS. URL-producing responses send `Vary: X-Forwarded-Proto` so an HTTP cache can distinguish representations selected by that header.
 
 ### Optional Syslog forwarding
 
@@ -98,7 +113,7 @@ Copy `.env.example` to `.env` next to `compose.yaml`. The local file is ignored 
 
 Classic Syslog receivers use different TCP framing conventions. The probe accepts RFC 3164 over UDP only and reports an RFC 3164/TCP combination as a configuration error.
 
-An application worker forwards the same JSON events in either format. Docker keeps its rotating `json-file` driver, so `docker-compose logs` remains available. The Docker Syslog driver can prevent startup when a TCP receiver is unreachable, even in non-blocking mode.
+An application worker forwards the same JSON events in either format. Docker sends stdout to journald, and `docker-compose logs` remains available. The Docker Syslog driver can prevent startup when a TCP receiver is unreachable, even in non-blocking mode.
 
 Forwarding is best effort. HTTP requests and stdout logging continue during an outage. Invalid settings and detected forwarding errors appear in local logs. The worker skips forwarding for five seconds after a transport error, then retries on a new event. It also skips forwarding when the queue is full, when an RFC 5424 JSON record exceeds 65,000 bytes, or when a complete RFC 3164 message exceeds 1,024 bytes. The full event remains in stdout in all cases. UDP has no delivery acknowledgement, so a missing receiver may go undetected.
 
@@ -119,11 +134,13 @@ Run the local regression tests with `python3 -B -m unittest discover -s tests`.
 
 Each origin request is logged as a JSON event including UTC receipt time, URL path, status, request ID, process-local sequence (when applicable), client address and User-Agent. The `http_host` field contains the received HTTP `Host` header, including a port when present. It is `null` if missing. Logging clips the value to 512 characters and replaces control characters. Forwarded-IP headers should only be trusted if set by a trusted proxy. For crawler attribution, compare source addresses with official provider-published ranges.
 
+The same event records `forwarded_proto` (received value or `null`, clipped to 512 characters), `effective_scheme`, `scheme_source` (`override`, `x-forwarded-proto` or `default`) and `effective_base_url`. It also records `scheme_override_matched` and the selected `scheme_override_rule`, or `null` when no rule matched. The `host_status` and `forwarded_proto_status` fields distinguish `valid`, `missing`, `invalid` and `ambiguous` headers, including when an override wins. For rejected Host values, `effective_base_url` is `null` and the event still has a request ID. The startup event reports `public_default_scheme` and has `public_base_url: null` because the public URL depends on each request.
+
 Startup, orderly shutdown and errors produce structured events with the release and build marker. TCP resets, aborted connections, broken pipes and socket timeouts produce a `connection_error` event with the peer address and error details. Unexpected handler failures produce a `handler_error` event and a Python traceback in the local container logs.
 
 ## Searching and indexing
 
-The canonical public URL is https://probe.msc2000.eu/. Possible search terms include **MSC Web Freshness Probe**, **ChatGPT Web Retrieval Freshness Benchmark**, and **probe.msc2000.eu**. The sitemap is available at https://probe.msc2000.eu/sitemap.xml. Both homepage and `/published.html` are intended for indexing, although crawler activity and search index inclusion are not guaranteed and may occur at different times.
+The public experiment is available at https://probe.msc2000.eu/. Possible search terms include **MSC Web Freshness Probe**, **ChatGPT Web Retrieval Freshness Benchmark**, and **probe.msc2000.eu**. The sitemap is available at https://probe.msc2000.eu/sitemap.xml. Both homepage and `/published.html` are intended for indexing, although crawler activity and search index inclusion are not guaranteed and may occur at different times.
 
 The robots policy explicitly allows all crawlers. It does not compel crawling or guarantee that ChatGPT can fetch the site live.
 
