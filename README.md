@@ -2,7 +2,7 @@
 
 **Public experiment:** https://probe.msc2000.eu/  
 **Repository:** https://github.com/Matze-S/msc-web-freshness-probe\
-**Current release:** V11 (`MSC-CHATGPT-WEB-FRESHNESS-20261211-V11`)\
+**Current release:** V12 (`MSC-CHATGPT-WEB-FRESHNESS-20261211-V12`)\
 **Developed with:** ChatGPT (OpenAI AI assistant)  
 **Hosted and operated by:** MSC, independently of OpenAI
 
@@ -30,7 +30,7 @@ The measurement payloads identify the probe as `msc-web-freshness-probe` and rep
 | Path | Function | Behavior |
 | --- | --- | --- |
 | `/` | Human-readable project homepage, current UTC time, build marker | New timestamp per request; search-indexable |
-| `/published.html` | Periodic published HTML snapshot | Changes on UTC hour boundary by default; `ETag` / `Last-Modified`; search-indexable |
+| `/published.html` | Periodic published HTML snapshot | Changes on UTC hour boundary by default and with the build; `ETag`; search-indexable |
 | `/timestamp.json` | Live machine-readable probe | Fresh UTC and Unix timestamps, request UUID, process-local sequence; `noindex` |
 | `/timestamp.txt` | Plain-text live probe | Fresh on each request; `noindex` |
 | `/robots.txt` | Crawler policy | All user agents allowed, including GPTBot, OAI-SearchBot and Googlebot |
@@ -40,6 +40,8 @@ The measurement payloads identify the probe as `msc-web-freshness-probe` and rep
 | `/mascot-v6.webp` | Small playful brain mascot in the footer | Static image |
 
 Site styling is intentionally small and server-rendered, without JavaScript or third-party resources.
+
+Snapshot revalidation uses `If-None-Match`. A request with only `If-Modified-Since` receives the current snapshot because a release can change its content within the same publication interval. The snapshot's published UTC timestamp and the sitemap's `lastmod` still mark the start of that interval.
 
 ## Running on Docker and Debian
 
@@ -56,7 +58,7 @@ docker-compose ps
 
 For Compose V2, use `docker compose` instead.
 
-To upgrade from V10, pull the new code and rebuild the service. Keep your existing `.env` settings. If Syslog is enabled and you want its messages grouped with the Docker host's logs, add `SYSLOG_HOSTNAME` before running `up`.
+To upgrade from V11, pull the new code and rebuild the service. Keep your existing `.env` settings. Set `SYSLOG_FORMAT=rfc3164` and `SYSLOG_PROTOCOL=udp` before running `up` if your receiver expects BSD Syslog.
 
 ```sh
 cd msc-web-freshness-probe
@@ -78,22 +80,27 @@ The server is stateless: there is no database or persistent application state. R
 
 ### Optional Syslog forwarding
 
-Copy `.env.example` to `.env` next to `compose.yaml`. The local file is ignored by Git and excluded from the Docker build context. Set `SYSLOG_HOST` to the receiver's DNS name or IP address and enable forwarding with `SYSLOG_ENABLED=true`. Compose reads the file when creating the container. Run `docker-compose up -d` after changing it. A reboot or container restart reuses the environment saved in the existing container.
+Copy `.env.example` to `.env` next to `compose.yaml`. The local file is ignored by Git and excluded from the Docker build context. Set `SYSLOG_HOST` to the receiver's DNS name or IP address and enable forwarding with `SYSLOG_ENABLED=true`. After changing `.env`, run `docker-compose up -d` to recreate the container with the new settings. A reboot or container restart reuses the environment saved in the existing container.
 
 | Setting | Default | Purpose |
 | --- | --- | --- |
 | `SYSLOG_ENABLED` | `false` | Enable forwarding with `true`. |
 | `SYSLOG_HOST` | Empty | Receiver's DNS name or IP address. Required when enabled. |
 | `SYSLOG_PORT` | `514` | Receiver port. |
-| `SYSLOG_PROTOCOL` | `udp` | UDP or TCP. TCP uses octet-counted framing (RFC 6587). |
-| `SYSLOG_TAG` | `msc-web-freshness-probe` | Syslog application name, up to 48 printable ASCII characters without spaces. |
-| `SYSLOG_HOSTNAME` | Empty | Sender name in the RFC 5424 header. Accepts 1 to 255 printable ASCII characters without spaces. |
+| `SYSLOG_PROTOCOL` | `udp` | Transport. TCP is available with RFC 5424 and uses RFC 6587 octet counting. |
+| `SYSLOG_FORMAT` | `rfc5424` | Header format. Use `rfc3164` for classic BSD Syslog over UDP. |
+| `SYSLOG_TAG` | `msc-web-freshness-probe` | Application name. RFC 5424 allows up to 48 printable ASCII characters without spaces. BSD mode allows 1 to 32 ASCII letters, digits, dots, underscores or hyphens. |
+| `SYSLOG_HOSTNAME` | Empty | Sender name in the header. Accepts 1 to 255 printable ASCII characters without spaces. |
 
-`SYSLOG_HOST` selects the receiver. Set `SYSLOG_HOSTNAME=your-docker-hostname` in `.env` to match the sender name used by the Docker host's system logs. If this value is empty or invalid, the application uses `socket.gethostname()`, which often returns the container ID. If that name is unavailable or invalid, the header uses the RFC 5424 NILVALUE (`-`).
+`SYSLOG_HOST` selects the receiver. Set `SYSLOG_HOSTNAME=your-docker-hostname` in `.env` to match the sender name used by the Docker host's system logs. If this value is empty or invalid, the application uses `socket.gethostname()`, which often returns the container ID. If that name is unavailable or invalid, the sender field falls back to `-` in RFC 5424 or `localhost` in RFC 3164.
 
-An application worker forwards the same JSON events as RFC 5424 messages under the configured tag. Docker keeps its rotating `json-file` driver, so `docker-compose logs` remains available. The Docker Syslog driver can prevent startup when a TCP receiver is unreachable, even in non-blocking mode.
+**RFC 5424** remains the default for receivers that recognize its versioned header and explicit sender field. **RFC 3164** uses the classic BSD layout with a local timestamp and `TAG:` before the JSON. A receiver that expects this layout can otherwise treat the RFC 5424 header as message text and label the sender with its network address. The BSD timestamp uses the sending process's local timezone, which is often UTC in a container. The JSON timestamps remain UTC and are the reference for measurements.
 
-Forwarding is best effort over plain UDP or TCP. HTTP requests and stdout logging continue during an outage. Invalid settings and detected forwarding errors appear in local logs. The worker skips forwarding for five seconds after a transport error, then retries on a new event. A full queue or JSON record above 65,000 bytes also skips forwarding while leaving stdout intact. UDP has no delivery acknowledgement, so a missing receiver may go undetected.
+Classic Syslog receivers use different TCP framing conventions. The probe accepts RFC 3164 over UDP only and reports an RFC 3164/TCP combination as a configuration error.
+
+An application worker forwards the same JSON events in either format. Docker keeps its rotating `json-file` driver, so `docker-compose logs` remains available. The Docker Syslog driver can prevent startup when a TCP receiver is unreachable, even in non-blocking mode.
+
+Forwarding is best effort. HTTP requests and stdout logging continue during an outage. Invalid settings and detected forwarding errors appear in local logs. The worker skips forwarding for five seconds after a transport error, then retries on a new event. It also skips forwarding when the queue is full, when an RFC 5424 JSON record exceeds 65,000 bytes, or when a complete RFC 3164 message exceeds 1,024 bytes. The full event remains in stdout in all cases. UDP has no delivery acknowledgement, so a missing receiver may go undetected.
 
 ## Verification
 
@@ -107,6 +114,8 @@ docker-compose logs --tail=30
 ```
 
 For a public check, replace `http://127.0.0.1:8080` with `https://probe.msc2000.eu`.
+
+Run the local regression tests with `python3 -B -m unittest discover -s tests`.
 
 Each origin request is logged as a JSON event including UTC receipt time, URL path, status, request ID, process-local sequence (when applicable), client address and User-Agent. The `http_host` field contains the received HTTP `Host` header, including a port when present. It is `null` if missing. Logging clips the value to 512 characters and replaces control characters. Forwarded-IP headers should only be trusted if set by a trusted proxy. For crawler attribution, compare source addresses with official provider-published ranges.
 

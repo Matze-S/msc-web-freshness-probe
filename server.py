@@ -17,7 +17,7 @@ import threading
 import time
 import uuid
 from datetime import datetime, timezone
-from email.utils import formatdate, parsedate_to_datetime
+from email.utils import formatdate
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 from xml.sax.saxutils import escape as xml_escape
@@ -28,7 +28,7 @@ PORT = int(os.getenv('PORT', '8080'))
 PUBLIC_BASE_URL = os.getenv('PUBLIC_BASE_URL', 'https://probe.msc2000.eu').rstrip('/')
 PUBLISH_INTERVAL_SECONDS = int(os.getenv('PUBLISH_INTERVAL_SECONDS', '3600'))
 PROBE_ID = 'msc-web-freshness-probe'
-RELEASE_NUMBER = 11
+RELEASE_NUMBER = 12
 RELEASE = f'V{RELEASE_NUMBER}'
 SITE_REVISION = f'MSC-CHATGPT-WEB-FRESHNESS-20261211-{RELEASE}'
 ENTITY_TAG = re.compile(r'(?:^|,)[ \t]*(?:W/)?("[\x21\x23-\x7e\x80-\xff]*")[ \t]*(?=,|$)')
@@ -289,28 +289,17 @@ class Handler(BaseHTTPRequestHandler):
                               'MSC Web Freshness Probe: periodically updated UTC snapshot for search engine indexing and ChatGPT web retrieval freshness measurements.',
                               pub_url, body_html)
             ctype = 'text/html; charset=utf-8'
-            last_modified = boundary
             etag = etag_for(body)
             # Allow a stored snapshot to be reused only after validation.
             cache_control = 'no-cache, must-revalidate'
-            # ETags take precedence over If-Modified-Since when both are supplied.
+            # Use the body-derived ETag because releases can change the snapshot
+            # without changing its publication time. Date-only clients get the body.
             inm = self.headers.get_all('If-None-Match')
-            ims = self.headers.get('If-Modified-Since')
             if inm is not None:
                 # If-None-Match uses weak comparison, so compare only the quoted tags.
                 entity_tags = ','.join(inm)
                 if entity_tags.strip() == '*' or etag in ENTITY_TAG.findall(entity_tags):
                     status = 304
-            elif ims:
-                # Date-only requests compare against the interval boundary.
-                try:
-                    since = parsedate_to_datetime(ims)
-                    if since.tzinfo is None:
-                        since = since.replace(tzinfo=timezone.utc)
-                    if since.timestamp() >= boundary:
-                        status = 304
-                except (ValueError, TypeError, OverflowError):
-                    pass
         elif path in ('/timestamp', '/timestamp.txt', '/timestamp.json'):
             with lock:
                 sequence += 1
