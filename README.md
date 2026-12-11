@@ -87,6 +87,9 @@ Copy `.env.example` to `.env` next to `compose.yaml`. The local file is ignored 
 | `SYSLOG_PORT` | `514` | Receiver port. |
 | `SYSLOG_PROTOCOL` | `udp` | UDP or TCP. TCP uses octet-counted framing (RFC 6587). |
 | `SYSLOG_TAG` | `msc-web-freshness-probe` | Syslog application name, up to 48 printable ASCII characters without spaces. |
+| `SYSLOG_HOSTNAME` | Empty | Sender name in the RFC 5424 header. Accepts 1 to 255 printable ASCII characters without spaces. |
+
+`SYSLOG_HOST` selects the receiver. Set `SYSLOG_HOSTNAME=your-docker-hostname` in `.env` to match the sender name used by the Docker host's system logs. If this value is empty or invalid, the application uses `socket.gethostname()`, which often returns the container ID. If that name is unavailable or invalid, the header uses the RFC 5424 NILVALUE (`-`).
 
 An application worker forwards the same JSON events as RFC 5424 messages under the configured tag. Docker keeps its rotating `json-file` driver, so `docker-compose logs` remains available. The Docker Syslog driver can prevent startup when a TCP receiver is unreachable, even in non-blocking mode.
 

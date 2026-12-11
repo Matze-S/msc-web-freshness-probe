@@ -16,6 +16,7 @@ services:
       SYSLOG_PORT: "${SYSLOG_PORT:-514}"
       SYSLOG_PROTOCOL: "${SYSLOG_PROTOCOL:-udp}"
       SYSLOG_TAG: "${SYSLOG_TAG:-msc-web-freshness-probe}"
+      SYSLOG_HOSTNAME: "${SYSLOG_HOSTNAME:-}"
     ports:
       - "8080:8080"
     read_only: true

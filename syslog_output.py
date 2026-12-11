@@ -7,6 +7,21 @@ import threading
 import time
 
 
+HOSTNAME_FIELD = re.compile(r'[!-~]{1,255}')
+
+
+def syslog_hostname():
+    """Choose a valid RFC 5424 sender hostname, or the NILVALUE."""
+    configured = os.getenv('SYSLOG_HOSTNAME', '')
+    if HOSTNAME_FIELD.fullmatch(configured):
+        return configured
+    try:
+        hostname = socket.gethostname()
+    except OSError:
+        return '-'
+    return hostname if HOSTNAME_FIELD.fullmatch(hostname) else '-'
+
+
 class SyslogOutput:
     @classmethod
     def from_environment(cls, default_tag, report_error):
@@ -29,12 +44,13 @@ class SyslogOutput:
             raise ValueError('SYSLOG_PROTOCOL must be udp or tcp')
         if not re.fullmatch(r'[!-~]{1,48}', tag):
             raise ValueError('SYSLOG_TAG must contain 1 to 48 printable ASCII characters without spaces')
-        return cls(host, port, protocol, tag, report_error)
+        return cls(host, port, protocol, tag, report_error, hostname=syslog_hostname())
 
-    def __init__(self, host, port, protocol, tag, report_error):
+    def __init__(self, host, port, protocol, tag, report_error, *, hostname):
         self.address = host, port
         self.tcp = protocol == 'tcp'
         self.tag = tag
+        self.hostname = hostname
         self.report_error = report_error
         self.pending = queue.Queue(maxsize=256)
         self.stopping = threading.Event()
@@ -80,7 +96,7 @@ class SyslogOutput:
                     continue
 
                 priority = 131 if is_error else 134  # local0.error or local0.info
-                message = f'<{priority}>1 {timestamp} - {self.tag} - - - {line}'.encode('ascii')
+                message = f'<{priority}>1 {timestamp} {self.hostname} {self.tag} - - - {line}'.encode('ascii')
                 try:
                     if connection is None:
                         connection = self.connect()
