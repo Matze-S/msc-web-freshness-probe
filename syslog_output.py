@@ -2,7 +2,8 @@
 
 server.py writes the local log and submits the serialized event to this module.
 A bounded queue hands events to a background thread, which owns the network
-socket and sends RFC 5424 messages over UDP or octet-counted TCP (RFC 6587).
+socket and sends RFC 5424 over UDP or octet-counted TCP (RFC 6587), or
+legacy RFC 3164 over UDP.
 """
 import os
 import queue
@@ -10,11 +11,15 @@ import re
 import socket
 import threading
 import time
+from datetime import datetime
 
 
 # RFC 5424 permits printable ASCII without spaces. Reject rather than rewrite
 # values containing field delimiters, line breaks or other control characters.
 HOSTNAME_FIELD = re.compile(r'[!-~]{1,255}')
+BSD_TAG = re.compile(r'[A-Za-z0-9_.-]{1,32}')
+BSD_MESSAGE_LIMIT = 1024
+BSD_MONTHS = ('Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec')
 
 
 def syslog_hostname():
@@ -58,6 +63,7 @@ class SyslogOutput:
         host = os.getenv('SYSLOG_HOST', '').strip()
         port = int(os.getenv('SYSLOG_PORT', '514'))
         protocol = os.getenv('SYSLOG_PROTOCOL', 'udp').strip().lower()
+        message_format = os.getenv('SYSLOG_FORMAT', 'rfc5424').strip().lower()
         tag = os.getenv('SYSLOG_TAG', default_tag)
         host = host.encode('idna').decode('ascii')
         if not re.fullmatch(r'[A-Za-z0-9_.:%-]{1,253}', host):
@@ -66,16 +72,25 @@ class SyslogOutput:
             raise ValueError('SYSLOG_PORT must be between 1 and 65535')
         if protocol not in ('udp', 'tcp'):
             raise ValueError('SYSLOG_PROTOCOL must be udp or tcp')
+        if message_format not in ('rfc5424', 'rfc3164'):
+            raise ValueError('SYSLOG_FORMAT must be rfc5424 or rfc3164')
         if not re.fullmatch(r'[!-~]{1,48}', tag):
             raise ValueError('SYSLOG_TAG must contain 1 to 48 printable ASCII characters without spaces')
-        return cls(host, port, protocol, tag, report_error, hostname=syslog_hostname())
+        if message_format == 'rfc3164':
+            if protocol != 'udp':
+                raise ValueError('SYSLOG_FORMAT=rfc3164 requires SYSLOG_PROTOCOL=udp')
+            if not BSD_TAG.fullmatch(tag):
+                raise ValueError('RFC 3164 SYSLOG_TAG must contain 1 to 32 letters, digits, dots, underscores or hyphens')
+        return cls(host, port, protocol, tag, report_error, hostname=syslog_hostname(),
+                   message_format=message_format)
 
-    def __init__(self, host, port, protocol, tag, report_error, *, hostname):
+    def __init__(self, host, port, protocol, tag, report_error, *, hostname, message_format='rfc5424'):
         """Start forwarding with a receiver address and a sender identity."""
         self.address = host, port
         self.tcp = protocol == 'tcp'
         self.tag = tag
         self.hostname = hostname
+        self.message_format = message_format
         self.report_error = report_error
         # Bound memory even if a receiver is slow or DNS resolution stalls.
         self.pending = queue.Queue(maxsize=256)
@@ -89,8 +104,9 @@ class SyslogOutput:
         Use timestamp in the header and is_error to choose the priority.
         Omit oversized events or events that arrive while the queue is full.
         """
-        # JSON is ASCII escaped. Bound queue memory and leave room for the RFC 5424 header.
-        if len(line) <= 65000:
+        # JSON is ASCII escaped. Oversized payloads never enter the queue.
+        payload_limit = BSD_MESSAGE_LIMIT if self.message_format == 'rfc3164' else 65000
+        if len(line) <= payload_limit:
             try:
                 self.pending.put_nowait((line, timestamp, is_error))
             except queue.Full:
@@ -121,6 +137,25 @@ class SyslogOutput:
                 last_error = exc
         raise last_error
 
+    def format_message(self, line, timestamp, is_error):
+        """Encode the chosen header and original JSON for the wire.
+
+        Return None for an RFC 3164 datagram over the 1024-octet limit.
+        Dropping it from Syslog keeps the full JSON event valid in stdout.
+        """
+        priority = 131 if is_error else 134  # local0.error or local0.info
+        if self.message_format == 'rfc3164':
+            local = datetime.fromisoformat(timestamp.replace('Z', '+00:00')).astimezone()
+            # Use English month abbreviations even when the process locale differs.
+            stamp = f'{BSD_MONTHS[local.month - 1]} {local.day:2d} {local:%H:%M:%S}'
+            # BSD headers have no NILVALUE. Use a local name when none is available.
+            hostname = 'localhost' if self.hostname == '-' else self.hostname
+            message = f'<{priority}>{stamp} {hostname} {self.tag}: {line}'.encode('ascii')
+            return message if len(message) <= BSD_MESSAGE_LIMIT else None
+
+        # Use NILVALUE for PROCID, MSGID and structured data. JSON is the message body.
+        return f'<{priority}>1 {timestamp} {self.hostname} {self.tag} - - - {line}'.encode('ascii')
+
     def forward(self):
         """Send queued events and re-open the socket after a transport error.
 
@@ -138,10 +173,9 @@ class SyslogOutput:
                 if time.monotonic() < retry_at:
                     continue
 
-                priority = 131 if is_error else 134  # local0.error or local0.info
-                # After timestamp, hostname and tag, use NILVALUE for PROCID,
-                # MSGID and structured data. The JSON event is the message body.
-                message = f'<{priority}>1 {timestamp} {self.hostname} {self.tag} - - - {line}'.encode('ascii')
+                message = self.format_message(line, timestamp, is_error)
+                if message is None:
+                    continue
                 try:
                     if connection is None:
                         connection = self.connect()
