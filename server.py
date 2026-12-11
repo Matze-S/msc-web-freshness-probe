@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""MSC public web freshness probe, standard library only (Debian 12 / i386)."""
+"""MSC public web freshness probe, standard library only."""
 import hashlib
 import html
 import json
 import os
 from pathlib import Path
 import re
+import signal
+import sys
 import threading
 import time
 import uuid
@@ -15,13 +17,15 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 from xml.sax.saxutils import escape as xml_escape
 
+from syslog_output import SyslogOutput
+
 PORT = int(os.getenv('PORT', '8080'))
 PUBLIC_BASE_URL = os.getenv('PUBLIC_BASE_URL', 'https://probe.msc2000.eu').rstrip('/')
 PUBLISH_INTERVAL_SECONDS = int(os.getenv('PUBLISH_INTERVAL_SECONDS', '3600'))
 PROBE_ID = 'msc-web-freshness-probe'
-RELEASE_NUMBER = 9
+RELEASE_NUMBER = 10
 RELEASE = f'V{RELEASE_NUMBER}'
-SITE_REVISION = f'MSC-CHATGPT-WEB-FRESHNESS-20261210-{RELEASE}'
+SITE_REVISION = f'MSC-CHATGPT-WEB-FRESHNESS-20261211-{RELEASE}'
 ENTITY_TAG = re.compile(r'(?:^|,)[ \t]*(?:W/)?("[\x21\x23-\x7e\x80-\xff]*")[ \t]*(?=,|$)')
 if not (60 <= PUBLISH_INTERVAL_SECONDS <= 86400):
     raise ValueError('PUBLISH_INTERVAL_SECONDS must be between 60 and 86400')
@@ -30,7 +34,11 @@ if not PUBLIC_BASE_URL.startswith('https://'):
 LOGO_BYTES = Path(__file__).with_name('msc-logo.png').read_bytes()
 MASCOT_BYTES = Path(__file__).with_name('mascot-v6.webp').read_bytes()
 lock = threading.Lock()
+log_lock = threading.Lock()
 sequence = 0
+syslog_output = None
+CONNECTION_ERRORS = (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, TimeoutError)
+HOST_CONTROL_CHARS = re.compile(r'[\x00-\x1f\x7f-\x9f]')
 
 
 def iso_from_seconds(sec):
@@ -41,8 +49,20 @@ def iso_from_ns(ns):
     return datetime.fromtimestamp(ns / 1e9, timezone.utc).isoformat(timespec='microseconds').replace('+00:00', 'Z')
 
 
-def log(**fields):
-    print(json.dumps(fields, sort_keys=True, separators=(',', ':')), flush=True)
+def log(*, forward=True, **fields):
+    fields.update(probe_id=PROBE_ID, release=RELEASE, site_revision=SITE_REVISION)
+    line = json.dumps(fields, sort_keys=True, separators=(',', ':'))
+    with log_lock:
+        print(line, flush=True)
+    if forward and syslog_output is not None:
+        timestamp = fields.get('received_utc') or fields['utc']
+        syslog_output.submit(line, timestamp, fields['event'].endswith('_error'))
+
+
+def log_error(event, error, *, forward=True, **fields):
+    log(event=event, utc=iso_from_ns(time.time_ns()), forward=forward,
+        error_type=type(error).__name__, errno=getattr(error, 'errno', None),
+        message=getattr(error, 'strerror', None) or str(error), **fields)
 
 
 def published_at(ts):
@@ -117,12 +137,29 @@ small,.muted{{opacity:.8}}.tag{{display:inline-block;padding:.2rem .55rem;border
 </body></html>\n'''.encode('utf-8')
 
 
+class ProbeServer(ThreadingHTTPServer):
+    def handle_error(self, request, client_address):
+        error = sys.exc_info()[1]
+        if isinstance(error, CONNECTION_ERRORS):
+            log_error('connection_error', error, peer_ip=client_address[0])
+        else:
+            log_error('handler_error', error, peer_ip=client_address[0])
+            super().handle_error(request, client_address)
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = f'MSC-Web-Freshness-Probe/{RELEASE_NUMBER}.0'
     sys_version = ''
 
     def log_message(self, fmt, *args):
         pass
+
+    def log_error(self, fmt, *args):
+        # BaseHTTPRequestHandler consumes socket timeouts inside handle_one_request.
+        if fmt == 'Request timed out: %r' and isinstance(args[0], TimeoutError):
+            log_error('connection_error', args[0], peer_ip=self.client_address[0])
+        else:
+            super().log_error(fmt, *args)
 
     def do_GET(self):
         self.handle_probe(True)
@@ -260,39 +297,63 @@ Sitemap: {PUBLIC_BASE_URL}/sitemap.xml
             body = b'not found\n'
             noindex = True
 
-        self.send_response(status)
-        self.send_header('Content-Type', ctype)
-        self.send_header('Cache-Control', cache_control)
-        self.send_header('X-Content-Type-Options', 'nosniff')
-        self.send_header('X-Probe-Request-Id', rid)
-        if last_modified is not None:
-            self.send_header('Last-Modified', formatdate(last_modified, usegmt=True))
-        if etag is not None:
-            self.send_header('ETag', etag)
-        if noindex:
-            self.send_header('X-Robots-Tag', 'noindex')
-        if status != 304:
-            self.send_header('Content-Length', str(len(body)))
-        self.end_headers()
-        if status != 304 and with_body:
-            try:
+        http_host = self.headers.get('Host')
+        if http_host is not None:
+            http_host = HOST_CONTROL_CHARS.sub('\ufffd', http_host[:512])
+        try:
+            self.send_response(status)
+            self.send_header('Content-Type', ctype)
+            self.send_header('Cache-Control', cache_control)
+            self.send_header('X-Content-Type-Options', 'nosniff')
+            self.send_header('X-Probe-Request-Id', rid)
+            if last_modified is not None:
+                self.send_header('Last-Modified', formatdate(last_modified, usegmt=True))
+            if etag is not None:
+                self.send_header('ETag', etag)
+            if noindex:
+                self.send_header('X-Robots-Tag', 'noindex')
+            if status != 304:
+                self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            if status != 304 and with_body:
                 self.wfile.write(body)
-            except (BrokenPipeError, ConnectionResetError):
-                pass
-        log(event='request', received_utc=iso_from_ns(now_ns), method=self.command,
-            path=path, status=status, request_id=rid, sequence=seq,
-            published_utc=lastmod_iso if path == '/published.html' else None,
-            peer_ip=self.client_address[0],
-            forwarded_for=self.headers.get('X-Forwarded-For'),
-            user_agent=self.headers.get('User-Agent'))
+        finally:
+            log(event='request', received_utc=iso_from_ns(now_ns), method=self.command,
+                path=path, status=status, request_id=rid, sequence=seq,
+                published_utc=lastmod_iso if path == '/published.html' else None,
+                peer_ip=self.client_address[0], http_host=http_host,
+                forwarded_for=self.headers.get('X-Forwarded-For'),
+                user_agent=self.headers.get('User-Agent'))
+
+
+def stop_on_sigterm(signum, frame):
+    raise KeyboardInterrupt
 
 
 def main():
-    server = ThreadingHTTPServer(('0.0.0.0', PORT), Handler)
-    server.daemon_threads = True
-    log(event='startup', utc=iso_from_ns(time.time_ns()), port=PORT,
-        public_base_url=PUBLIC_BASE_URL, publish_interval_seconds=PUBLISH_INTERVAL_SECONDS)
-    server.serve_forever(poll_interval=0.2)
+    global syslog_output
+    signal.signal(signal.SIGTERM, stop_on_sigterm)
+    try:
+        syslog_output = SyslogOutput.from_environment(
+            PROBE_ID, lambda error: log_error('syslog_forward_error', error, forward=False))
+    except ValueError as error:
+        log_error('syslog_config_error', error, forward=False)
+    try:
+        with ProbeServer(('0.0.0.0', PORT), Handler) as server:
+            log(event='startup', utc=iso_from_ns(time.time_ns()), port=PORT,
+                public_base_url=PUBLIC_BASE_URL, publish_interval_seconds=PUBLISH_INTERVAL_SECONDS)
+            try:
+                server.serve_forever(poll_interval=0.2)
+            finally:
+                log(event='shutdown', utc=iso_from_ns(time.time_ns()))
+    except KeyboardInterrupt:
+        pass
+    except Exception as error:
+        log_error('server_error', error)
+        raise
+    finally:
+        if syslog_output is not None:
+            syslog_output.close()
 
 
 if __name__ == '__main__':
